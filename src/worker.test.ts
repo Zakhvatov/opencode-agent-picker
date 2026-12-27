@@ -59,6 +59,9 @@ function fakeOpenCode() {
     async getSession(sessionId) {
       return { id: sessionId, agent, title: 'Native chat' }
     },
+    async listSessions() {
+      return []
+    },
     async switchAgent(sessionId, agentId) {
       calls.switchAgent.push([sessionId, agentId])
       agent = agentId
@@ -152,5 +155,53 @@ test('events before the first panel request do not start work', async () => {
   await new Promise((resolve) => setTimeout(resolve, 10))
   assert.equal(calls.version, 0)
   assert.equal(worker.posts.length, 0)
+  await worker.deactivate()
+})
+
+test('picker.startChat launches a chat and sets the chosen agent on the new session', async () => {
+  let afterLaunch = false
+  let agent: string | null = null
+  const host = mockHost({ results: STATE_RESULTS })
+  const service: OpenCodeService = {
+    async version() {
+      return '2.6.7'
+    },
+    async listAgents() {
+      return [
+        { id: 'build', name: 'Build', description: 'Default', mode: 'primary' },
+        { id: 'plan', name: 'Plan', description: 'Plan only', mode: 'primary' }
+      ]
+    },
+    async getSession(sessionId) {
+      return { id: sessionId, agent, title: null }
+    },
+    async listSessions() {
+      return [
+        { id: 'ses_old', agent: 'build', title: null, created: 1 },
+        ...(afterLaunch ? [{ id: 'ses_new', agent: null, title: null, created: 2 }] : [])
+      ]
+    },
+    async switchAgent(sessionId, agentId) {
+      if (sessionId !== 'ses_new') throw new Error('unexpected session')
+      agent = agentId
+    }
+  }
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        opencode: service,
+        launcher: {
+          async launch() {
+            afterLaunch = true
+            return { orcaSessionId: 'orca-chat' }
+          }
+        }
+      }),
+      deactivate: workerModule.deactivate
+    },
+    { host }
+  )
+  const result = await worker.request('picker.startChat', { agentId: 'plan' })
+  assert.deepEqual(result, { ok: true, sessionId: 'ses_new', agentId: 'plan' })
   await worker.deactivate()
 })

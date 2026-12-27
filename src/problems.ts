@@ -13,6 +13,7 @@ const MESSAGES: Record<PickerProblemCode, string> = {
   AGENT_NOT_FOUND: 'Агент OpenCode не найден среди доступных primary-агентов этого workspace.',
   CHAT_SESSION_ID_UNSUPPORTED: 'Orca не вернула для Native Chat идентификатор сессии OpenCode вида ses_...',
   APPLY_UNCONFIRMED: 'OpenCode не подтвердил смену агента.',
+  LAUNCH_FAILED: 'Не удалось открыть новый Native Chat с выбранным агентом.',
   CANCELLED: 'Запрос отменён.',
   UNKNOWN: 'Не удалось выполнить действие.'
 }

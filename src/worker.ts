@@ -1,12 +1,21 @@
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { OpenCodeClient } from './opencode/client'
 import type { OpenCodeService } from './opencode/types'
-import { applyAgent, loadPickerState, selectChat, type PickerDeps, type PickerHost } from './picker'
+import { OrcaCliLauncher, type NativeChatLauncher } from './orca/launcher'
+import {
+  applyAgent,
+  loadPickerState,
+  selectChat,
+  startChat,
+  type PickerDeps,
+  type PickerHost
+} from './picker'
 import { problemFromUnknown } from './problems'
 import type { PickerState } from './protocol'
 
 export type WorkerDeps = {
   opencode: OpenCodeService
+  launcher?: NativeChatLauncher
   now?: () => number
   debounceMs?: number
 }
@@ -36,6 +45,7 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
     const pickerDeps: PickerDeps = {
       host,
       opencode: deps.opencode,
+      launcher: deps.launcher,
       now: deps.now
     }
     const disposables: Disposable[] = []
@@ -100,6 +110,11 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
       return outcome.result
     })
 
+    orca.panels.handle('picker.startChat', async (input, context) => {
+      markActive()
+      return startChat(pickerDeps, input, { signal: context.signal })
+    })
+
     disposables.push(
       orca.events.on('agent.status.changed', () => {
         scheduleRefresh()
@@ -124,7 +139,10 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  createWorker({ opencode: new OpenCodeClient() })(orca)
+  createWorker({
+    opencode: new OpenCodeClient(),
+    launcher: new OrcaCliLauncher()
+  })(orca)
 }
 
 export function deactivate(): void {

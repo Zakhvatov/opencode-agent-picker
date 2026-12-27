@@ -8,7 +8,8 @@ import type {
   CallOptions,
   OpenCodeAgent,
   OpenCodeService,
-  OpenCodeSession
+  OpenCodeSession,
+  OpenCodeSessionSummary
 } from './types'
 
 const API_TIMEOUT_MS = 12_000
@@ -309,6 +310,35 @@ export class OpenCodeClient implements OpenCodeService {
       options
     )
     return normalizeSession(dataOf(parseJson(result.stdout)), sessionId)
+  }
+
+  async listSessions(
+    directory: string,
+    options?: CallOptions
+  ): Promise<OpenCodeSessionSummary[]> {
+    if (!directory || directory.length > 32 * 1024 || directory.includes('\u0000')) {
+      throw new OpenCodeError('INVALID_INPUT', 'Некорректный путь workspace.')
+    }
+    const result = await this.run(['api', 'GET', '/api/session'], this.apiTimeoutMs, options)
+    const response = parseJson(result.stdout)
+    if (!isJsonRecord(response) || !Array.isArray(response.data)) {
+      throw new OpenCodeError('BAD_RESPONSE', 'В ответе /api/session нет массива data.')
+    }
+    const sessions: OpenCodeSessionSummary[] = []
+    for (const item of response.data) {
+      if (!isJsonRecord(item) || !isSessionId(item.id)) continue
+      const location = isJsonRecord(item.location) ? item.location : null
+      if (!location || location.directory !== directory) continue
+      const time = isJsonRecord(item.time) ? item.time : null
+      sessions.push({
+        id: item.id,
+        agent: typeof item.agent === 'string' && item.agent ? item.agent : null,
+        title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : null,
+        created: time && typeof time.created === 'number' ? time.created : null
+      })
+    }
+    sessions.sort((a, b) => (b.created ?? 0) - (a.created ?? 0))
+    return sessions
   }
 
   async switchAgent(sessionId: string, agentId: string, options?: CallOptions): Promise<void> {

@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { OpenCodeError } from './opencode/errors'
-import type { AgentChangeEvent, OpenCodeService } from './opencode/types'
-import { applyAgent, loadPickerState, selectChat } from './picker'
+import type { OpenCodeService, OpenCodeSessionSummary } from './opencode/types'
+import { applyAgent, loadPickerState, selectChat, startChat } from './picker'
 import type { PickerHost, OrcaAgentRow, WorkspaceContext, WorkspaceRow } from './picker'
 
 const NOW = 1_700_000_000_000
@@ -70,11 +70,13 @@ function makeOpenCode(options: {
   sessions?: Record<string, { id: string; agent: string | null; title: string | null } | Error>
   onSwitch?: (sessionId: string, agentId: string) => void
   switchError?: Error
+  sessionList?: OpenCodeSessionSummary[] | (() => OpenCodeSessionSummary[])
 } = {}) {
   const calls = {
     version: 0,
     listAgents: [] as string[],
     getSession: [] as string[],
+    listSessions: [] as string[],
     switchAgent: [] as [string, string][]
   }
   const service: OpenCodeService = {
@@ -99,6 +101,12 @@ function makeOpenCode(options: {
       if (value instanceof Error) throw value
       if (!value) throw new OpenCodeError('SESSION_NOT_FOUND')
       return value
+    },
+    async listSessions(directory) {
+      calls.listSessions.push(directory)
+      return typeof options.sessionList === 'function'
+        ? options.sessionList()
+        : (options.sessionList ?? [])
     },
     async switchAgent(sessionId, agentId) {
       calls.switchAgent.push([sessionId, agentId])
@@ -321,4 +329,116 @@ test('applyAgent validates input', async () => {
   )
   assert.equal(outcome.result.errorCode, 'INVALID_INPUT')
   assert.equal(calls.version, 0)
+})
+
+test('startChat opens a new chat, waits for the OpenCode session and sets the agent', async () => {
+  let afterLaunch = false
+  let agent: string | null = null
+  const launched: string[] = []
+  const { host } = makeHost({ agents: [] })
+  const { service, calls } = makeOpenCode({
+    sessionList: () => [
+      { id: 'ses_old', agent: 'build', title: 'Old', created: 1 },
+      ...(afterLaunch
+        ? [{ id: 'ses_new', agent: null, title: null, created: 2 }]
+        : [])
+    ],
+    sessions: {
+      get ses_new() {
+        return { id: 'ses_new', agent, title: null }
+      }
+    },
+    onSwitch: (_sessionId, agentId) => {
+      agent = agentId
+    }
+  })
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      now: () => NOW,
+      delay: async () => {},
+      launcher: {
+        async launch(directory) {
+          launched.push(directory)
+          afterLaunch = true
+          return { orcaSessionId: 'orca-1' }
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.deepEqual(result, { ok: true, sessionId: 'ses_new', agentId: 'plan' })
+  assert.deepEqual(launched, [PATH])
+  assert.deepEqual(calls.listSessions, [PATH, PATH])
+  assert.deepEqual(calls.switchAgent, [['ses_new', 'plan']])
+})
+
+test('startChat rejects an unknown agent before launching a chat', async () => {
+  const launched: string[] = []
+  const { host } = makeHost()
+  const { service } = makeOpenCode()
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch(directory) {
+          launched.push(directory)
+          return { orcaSessionId: 'orca-1' }
+        }
+      }
+    },
+    { agentId: 'missing-agent' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'AGENT_NOT_FOUND')
+  assert.deepEqual(launched, [])
+})
+
+test('startChat reports LAUNCH_FAILED when the new session never appears', async () => {
+  const launched: string[] = []
+  const { host } = makeHost()
+  const { service } = makeOpenCode({
+    sessionList: () => [{ id: 'ses_old', agent: 'build', title: 'Old', created: 1 }]
+  })
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch(directory) {
+          launched.push(directory)
+          return { orcaSessionId: 'orca-1' }
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'LAUNCH_FAILED')
+  assert.deepEqual(launched, [PATH])
+})
+
+test('startChat reports LAUNCH_FAILED when Orca CLI refuses to launch', async () => {
+  const { host } = makeHost()
+  const { service } = makeOpenCode()
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch() {
+          throw new Error('orca CLI failed')
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'LAUNCH_FAILED')
+  assert.match(result.message ?? '', /orca CLI failed/)
 })

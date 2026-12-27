@@ -102,6 +102,45 @@ test('getSession maps a missing session to SESSION_NOT_FOUND', async () => {
   await rejectsWith(client.getSession('ses_gone'), 'SESSION_NOT_FOUND')
 })
 
+test('listSessions filters by directory and sorts newest first', async () => {
+  const body = JSON.stringify({
+    data: [
+      {
+        id: 'ses_old',
+        agent: 'build',
+        title: 'Old',
+        time: { created: 10 },
+        location: { directory: '/tmp/project' }
+      },
+      {
+        id: 'ses_new',
+        title: 'New',
+        time: { created: 20 },
+        location: { directory: '/tmp/project' }
+      },
+      {
+        id: 'ses_other',
+        agent: 'plan',
+        time: { created: 30 },
+        location: { directory: '/tmp/other' }
+      },
+      {
+        id: 'bad id',
+        time: { created: 40 },
+        location: { directory: '/tmp/project' }
+      }
+    ]
+  })
+  const { calls, exec } = scripted(() => body)
+  const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
+  const sessions = await client.listSessions('/tmp/project')
+  assert.deepEqual(sessions, [
+    { id: 'ses_new', agent: null, title: 'New', created: 20 },
+    { id: 'ses_old', agent: 'build', title: 'Old', created: 10 }
+  ])
+  assert.deepEqual(calls[0].args, ['api', 'GET', '/api/session'])
+})
+
 test('getSession and switchAgent validate ids without calling the CLI', async () => {
   let called = 0
   const exec: ExecFileFn = async () => {

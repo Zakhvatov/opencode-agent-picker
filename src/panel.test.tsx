@@ -168,18 +168,30 @@ test('shows the worker error callout and an empty agent state', async () => {
   await view.unmount()
 })
 
-test('shows project agents disabled until Native Chat has a session', async () => {
+test('clicking an agent without a Native Chat starts a new chat with it', async () => {
   const state = makeState({ chats: [], selectedChatId: null, currentAgentId: null })
-  const host = mockHost({ requests: { 'picker.load': () => state } })
+  const started: string[] = []
+  const host = mockHost({
+    requests: {
+      'picker.load': () => state,
+      'picker.startChat': ({ agentId }) => {
+        started.push(agentId)
+        return { ok: true, sessionId: 'ses_new', agentId }
+      }
+    }
+  })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: /Отправьте первое сообщение в Native Chat/ }))
+  assert.ok(view.find({ text: /Нажмите на агента, чтобы открыть новый Native Chat/ }))
   const build = view.find({ type: 'ListItem', label: 'Build' })
   const plan = view.find({ type: 'ListItem', label: 'Plan' })
   assert.ok(build)
   assert.ok(plan)
-  assert.equal(build.disabled, true)
-  assert.equal(plan.disabled, true)
+  assert.equal(build.disabled, false)
+  assert.equal(plan.disabled, false)
+  await view.press({ label: 'Build' })
+  assert.deepEqual(started, ['build'])
   assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 

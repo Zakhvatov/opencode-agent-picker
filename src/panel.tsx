@@ -22,6 +22,7 @@ import type { PickerChat, PickerProblem, PickerState } from './protocol'
 const state = atom<PickerState | null>(null)
 const loading = atom(true)
 const applying = atom(false)
+const starting = atom(false)
 const localError = atom<PickerProblem | null>(null)
 const actionError = atom<PickerProblem | null>(null)
 
@@ -73,6 +74,30 @@ async function selectChat(sessionId: string): Promise<void> {
   }
 }
 
+async function startNewChat(agentId: string): Promise<void> {
+  if (!agentId || read(starting) || read(applying)) return
+  set(starting, true)
+  set(actionError, null)
+  set(localError, null)
+  try {
+    const result = await plugin.request(
+      'picker.startChat',
+      { agentId },
+      { timeoutMs: REQUEST_TIMEOUT_MS }
+    )
+    if (!result.ok) {
+      set(actionError, {
+        code: result.errorCode ?? 'LAUNCH_FAILED',
+        message: result.message ?? 'Не удалось открыть новый чат с выбранным агентом.'
+      })
+    }
+  } catch (cause) {
+    set(actionError, problemFromUnknown(cause))
+  } finally {
+    set(starting, false)
+  }
+}
+
 async function chooseAgent(agentId: string): Promise<void> {
   const current = read(state)
   if (!current?.selectedChatId || !agentId || read(applying)) return
@@ -114,6 +139,7 @@ export default function Panel() {
   const current = read(state)
   const isLoading = read(loading)
   const isApplying = read(applying)
+  const isStarting = read(starting)
   const local = read(localError)
   const action = read(actionError)
   const error = action ?? local ?? current?.error ?? null
@@ -125,6 +151,7 @@ export default function Panel() {
       : undefined
   const selectedChat =
     current?.chats.find((chat) => chat.sessionId === current.selectedChatId) ?? null
+  const canStartChat = !!current && current.chats.length === 0
 
   return (
     <Stack gap="md">
@@ -134,7 +161,7 @@ export default function Panel() {
           icon="refresh"
           label="Обновить"
           variant="ghost"
-          disabled={isLoading || isApplying}
+          disabled={isLoading || isApplying || isStarting}
           onPress={() => {
             void refresh()
           }}
@@ -174,7 +201,7 @@ export default function Panel() {
         <>
           {current.chats.length === 0 ? (
             <Text muted size="xs">
-              Отправьте первое сообщение в Native Chat, чтобы выбрать агента.
+              Нажмите на агента, чтобы открыть новый Native Chat с ним.
             </Text>
           ) : null}
 
@@ -187,7 +214,7 @@ export default function Panel() {
                 value: chat.sessionId,
                 label: chatLabel(chat, current.chats)
               }))}
-              disabled={isLoading || isApplying}
+              disabled={isLoading || isApplying || isStarting}
               onChange={(value) => {
                 void selectChat(value)
               }}
@@ -214,14 +241,27 @@ export default function Panel() {
                     key={agent.id}
                     title={agent.name === agent.id ? agent.id : agent.name}
                     current={agent.id === currentAgentId}
-                    disabled={!selectedChat || isApplying || isLoading}
+                    disabled={
+                      (!selectedChat && !canStartChat) ||
+                      isApplying ||
+                      isStarting ||
+                      isLoading
+                    }
                     onPress={() => {
-                      void chooseAgent(agent.id)
+                      if (canStartChat) {
+                        void startNewChat(agent.id)
+                      } else {
+                        void chooseAgent(agent.id)
+                      }
                     }}
                   />
                 ))}
               </List>
-              {isApplying ? (
+              {isStarting ? (
+                <Text muted size="xs">
+                  Открываю чат…
+                </Text>
+              ) : isApplying ? (
                 <Text muted size="xs">
                   Применяю…
                 </Text>

@@ -14,6 +14,7 @@ export type PickerProblemCode =
   | 'AGENT_NOT_FOUND'
   | 'CHAT_SESSION_ID_UNSUPPORTED'
   | 'APPLY_UNCONFIRMED'
+  | 'LAUNCH_FAILED'
   | 'CANCELLED'
   | 'UNKNOWN'
 
@@ -62,6 +63,14 @@ export type PickerApplyResult = {
   message?: string
 }
 
+export type PickerStartResult = {
+  ok: boolean
+  sessionId?: string
+  agentId?: string
+  errorCode?: PickerProblemCode
+  message?: string
+}
+
 export type PickerLoadInput = { force?: boolean }
 
 declare module 'orca' {
@@ -71,6 +80,10 @@ declare module 'orca' {
     'picker.applyAgent': {
       input: { sessionId: string; agentId: string }
       output: PickerApplyResult
+    }
+    'picker.startChat': {
+      input: { agentId: string }
+      output: PickerStartResult
     }
   }
   interface PluginPanelEvents {

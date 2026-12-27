@@ -1,12 +1,14 @@
 import { OpenCodeError } from './opencode/errors'
 import { isAgentId, isSessionId } from './opencode/client'
 import type { OpenCodeService } from './opencode/types'
+import type { NativeChatLauncher } from './orca/launcher'
 import { isRecord, problem, problemFromUnknown } from './problems'
 import type {
   PickerAgent,
   PickerApplyResult,
   PickerChat,
   PickerProblem,
+  PickerStartResult,
   PickerState,
   PickerWorkspace
 } from './protocol'
@@ -46,7 +48,9 @@ export interface PickerHost {
 export type PickerDeps = {
   host: PickerHost
   opencode: OpenCodeService
+  launcher?: NativeChatLauncher
   now?: () => number
+  delay?: (ms: number) => Promise<void>
 }
 
 export type LoadOptions = { signal?: AbortSignal }
@@ -292,6 +296,106 @@ export async function selectChat(
     error: state.error ?? storageError
   }
   return state
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export async function startChat(
+  deps: PickerDeps,
+  input: unknown,
+  options: LoadOptions = {}
+): Promise<PickerStartResult> {
+  const signal = options.signal
+  if (!isRecord(input) || !isAgentId(input.agentId)) {
+    const issue = problem('INVALID_INPUT', 'Нужен корректный agentId.')
+    return { ok: false, errorCode: issue.code, message: issue.message }
+  }
+  const agentId = input.agentId
+  const fail = (cause: PickerProblem): PickerStartResult => ({
+    ok: false,
+    errorCode: cause.code,
+    message: cause.message
+  })
+
+  try {
+    const context = await deps.host.readContext()
+    if (!context?.workspaceId) return fail(problem('NO_WORKSPACE'))
+    const workspaces = await deps.host.listWorkspaces()
+    const row = workspaces.find((item) => item.id === context.workspaceId)
+    if (!row) return fail(problem('NO_WORKSPACE', 'Workspace не найден в списке Orca.'))
+    if (!isLocalHost(row.hostId)) {
+      return fail(
+        problem(
+          'REMOTE_WORKSPACE',
+          `Workspace на хосте ${row.hostId}. Первая версия плагина работает только с локальными workspace.`
+        )
+      )
+    }
+    if (!deps.launcher) {
+      return fail(problem('LAUNCH_FAILED', 'Запуск нового Native Chat не настроен.'))
+    }
+
+    await deps.opencode.version({ signal })
+    const agents = await deps.opencode.listAgents(row.path, { signal })
+    if (!agents.some((agent) => agent.id === agentId)) {
+      return fail(problem('AGENT_NOT_FOUND'))
+    }
+
+    const before = await deps.opencode.listSessions(row.path, { signal })
+    const beforeIds = new Set(before.map((session) => session.id))
+
+    try {
+      await deps.launcher.launch(row.path, { signal })
+    } catch (cause) {
+      return fail(
+        problem(
+          'LAUNCH_FAILED',
+          cause instanceof Error ? cause.message : 'Orca CLI не открыл новый Native Chat.'
+        )
+      )
+    }
+
+    const pause = deps.delay ?? wait
+    const attempts = 40
+    let newSessionId: string | null = null
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (signal?.aborted) return fail(problem('CANCELLED'))
+      const sessions = await deps.opencode.listSessions(row.path, { signal })
+      const fresh = sessions
+        .filter((session) => !beforeIds.has(session.id))
+        .sort((a, b) => (b.created ?? 0) - (a.created ?? 0))
+      if (fresh.length > 0) {
+        newSessionId = fresh[0].id
+        break
+      }
+      if (attempt < attempts - 1) await pause(250)
+    }
+    if (!newSessionId) {
+      return fail(
+        problem(
+          'LAUNCH_FAILED',
+          'Новый Native Chat открыт, но его сессия OpenCode не появилась. Закройте лишний чат и попробуйте снова.'
+        )
+      )
+    }
+
+    await deps.opencode.switchAgent(newSessionId, agentId, { signal })
+    const confirmed = await deps.opencode.getSession(newSessionId, { signal })
+    if (confirmed.agent !== agentId) {
+      return fail(
+        problem(
+          'APPLY_UNCONFIRMED',
+          `OpenCode не подтвердил смену агента: сейчас ${confirmed.agent ?? 'агент не выбран'}.`
+        )
+      )
+    }
+    return { ok: true, sessionId: newSessionId, agentId: confirmed.agent }
+  } catch (cause) {
+    const issue = problemFromUnknown(cause)
+    return { ok: false, errorCode: issue.code, message: issue.message }
+  }
 }
 
 export async function applyAgent(
