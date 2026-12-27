@@ -54,8 +54,13 @@ declare module 'node:child_process' {
 }
 
 declare module 'node:fs' {
+  export interface Stats {
+    isFile(): boolean
+  }
   export function existsSync(path: string): boolean
   export function accessSync(path: string, mode?: number): void
+  export function statSync(path: string): Stats
+  export function realpathSync(path: string): string
   export const constants: { X_OK: number }
 }
 
@@ -66,6 +71,15 @@ declare module 'node:os' {
 declare module 'node:path' {
   export const delimiter: string
   export function join(...parts: string[]): string
+  export function resolve(...parts: string[]): string
+}
+
+declare module 'node:string_decoder' {
+  export class StringDecoder {
+    constructor(encoding?: string)
+    write(buffer: unknown): string
+    end(): string
+  }
 }
 
 declare const process: {
@@ -73,4 +87,14 @@ declare const process: {
   readonly platform: string
   readonly version: string
   cwd(): string
+}
+
+interface PromiseWithResolvers<T> {
+  promise: Promise<T>
+  resolve: (value: T | PromiseLike<T>) => void
+  reject: (reason?: unknown) => void
+}
+
+interface PromiseConstructor {
+  withResolvers<T>(): PromiseWithResolvers<T>
 }

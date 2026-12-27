@@ -76,6 +76,56 @@ test('version is cached and only 2.x is supported', async () => {
 test('parseVersion reads the CLI line', () => {
   assert.equal(parseVersion('opencode v2.6.7'), '2.6.7')
   assert.equal(parseVersion('2.0.0'), '2.0.0')
+  assert.equal(parseVersion('notice v1.2.3\nopencode v2.6.7\n'), '2.6.7')
+})
+
+test('listSessions compares normalized directories', async () => {
+  const body = JSON.stringify({
+    data: [
+      {
+        id: 'ses_abc',
+        agent: 'build',
+        title: 'Here',
+        time: { created: 10 },
+        location: { directory: '/tmp/project/./' }
+      }
+    ]
+  })
+  const { exec } = scripted(() => body)
+  const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
+  const sessions = await client.listSessions('/tmp/project')
+  assert.deepEqual(sessions.map((session) => session.id), ['ses_abc'])
+})
+
+test('version rejects immediately when the signal is already aborted', async () => {
+  let calls = 0
+  const exec: ExecFileFn = async () => {
+    calls++
+    throw { code: 'ENOENT', message: 'spawn opencode ENOENT' }
+  }
+  const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
+  const controller = new AbortController()
+  controller.abort()
+  await rejectsWith(client.version({ signal: controller.signal }), 'CANCELLED')
+  assert.equal(calls, 0)
+})
+
+test('concurrent version calls are not cancelled by the first caller signal', async () => {
+  const gate = Promise.withResolvers<{ stdout: string; stderr: string }>()
+  let calls = 0
+  const exec: ExecFileFn = async () => {
+    calls++
+    return gate.promise
+  }
+  const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
+  const controller = new AbortController()
+  const first = client.version({ signal: controller.signal })
+  const second = client.version()
+  controller.abort()
+  await rejectsWith(first, 'CANCELLED')
+  gate.resolve({ stdout: 'opencode v2.6.7\n', stderr: '' })
+  assert.equal(await second, '2.6.7')
+  assert.equal(calls, 1)
 })
 
 test('getSession reads the agent and title', async () => {
@@ -179,6 +229,45 @@ test('exec failures map to stable problem codes', async () => {
   }
   const slow = new OpenCodeClient({ binary: '/fake/opencode', exec: timeout })
   await rejectsWith(slow.listAgents('/tmp'), 'OPENCODE_TIMEOUT')
+})
+
+test('watchAgentEvents drains stderr, buffers chunks and stops on dispose', () => {
+  const hooks: { stdout?: (chunk: unknown) => void } = {}
+  let stderrDrained = false
+  let killed = false
+  const child = {
+    stdout: {
+      on: (_event: 'data', listener: (chunk: unknown) => void) => {
+        hooks.stdout = listener
+      }
+    },
+    stderr: {
+      on: (_event: 'data', listener: (chunk: unknown) => void) => {
+        stderrDrained = listener !== null
+      }
+    },
+    on: () => {},
+    kill: () => {
+      killed = true
+      return true
+    }
+  }
+  const client = new OpenCodeClient({
+    binary: '/fake/opencode',
+    spawnProcess: (() => child) as never
+  })
+  const events: { sessionId: string; agentId: string }[] = []
+  const watcher = client.watchAgentEvents((event) => events.push(event))
+  assert.equal(stderrDrained, true)
+  const line = 'data: {"type":"session.agent.selected","data":{"sessionID":"ses_abc","agent":"plan"}}\n'
+  hooks.stdout?.(line.slice(0, 17))
+  assert.equal(events.length, 0)
+  hooks.stdout?.(line.slice(17))
+  assert.deepEqual(events, [{ sessionId: 'ses_abc', agentId: 'plan' }])
+  watcher.dispose()
+  assert.equal(killed, true)
+  hooks.stdout?.(line)
+  assert.equal(events.length, 1)
 })
 
 test('parseAgentEventLine understands only session.agent.selected', () => {

@@ -2,10 +2,10 @@
   "name": "opencode-agent-picker",
   "private": true,
   "version": "0.1.0",
-  "description": "Orca plugin that chooses the OpenCode agent for an existing Native Chat.",
+  "description": "Orca plugin that chooses the OpenCode agent for a Native Chat or starts a new chat with it.",
   "scripts": {
     "types": "orca plugin types .",
-    "typecheck": "tsc -p .",
+    "typecheck": "orca plugin types . && tsc -p .",
     "validate": "orca plugin validate .",
     "test": "orca plugin test .",
     "check": "orca plugin check ."

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
-import { delimiter, join } from 'node:path'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { resolveExecutable } from '../binary'
 
 const LAUNCH_TIMEOUT_MS = 20_000
 const MAX_BUFFER = 1024 * 1024
@@ -15,30 +16,12 @@ export interface NativeChatLauncher {
 
 type ExecOutcome = { stdout: string; stderr: string }
 
-function isExecutable(path: string): boolean {
-  try {
-    if (!existsSync(path)) return false
-    accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function resolveOrcaBinary(): string {
-  const fromEnv = process.env.ORCA_BIN?.trim()
-  if (fromEnv) return fromEnv
-  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  const candidates = [
-    ...pathDirs.map((dir) => join(dir, 'orca')),
+  return resolveExecutable('ORCA_BIN', 'orca', [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
     '/usr/local/bin/orca',
-    join(process.env.HOME ?? '', '.local', 'bin', 'orca')
-  ]
-  for (const candidate of candidates) {
-    if (candidate && isExecutable(candidate)) return candidate
-  }
-  return 'orca'
+    join(homedir(), '.local', 'bin', 'orca')
+  ])
 }
 
 function execOrca(
@@ -68,6 +51,19 @@ function execOrca(
   })
 }
 
+function launchFailureDetail(response: Record<string, unknown>): string {
+  const direct = [response.message, response.error, response.reason].find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0
+  )
+  if (direct) return direct.trim().slice(0, 300)
+  const nested = response.error
+  if (typeof nested === 'object' && nested !== null && !Array.isArray(nested)) {
+    const message = (nested as Record<string, unknown>).message
+    if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 300)
+  }
+  return ''
+}
+
 function parseLaunchResult(stdout: string): NativeChatLaunch {
   let parsed: unknown
   try {
@@ -81,14 +77,21 @@ function parseLaunchResult(stdout: string): NativeChatLaunch {
   const response = parsed as Record<string, unknown>
   const result = response.result
   if (response.ok !== true || typeof result !== 'object' || result === null) {
-    throw new Error('Orca CLI не смог открыть Native Chat.')
+    const detail = launchFailureDetail(response)
+    throw new Error(
+      detail ? `Orca CLI не смог открыть Native Chat: ${detail}` : 'Orca CLI не смог открыть Native Chat.'
+    )
   }
   const outcome = (result as Record<string, unknown>).outcome
   if (typeof outcome !== 'object' || outcome === null) {
     throw new Error('В ответе Orca CLI нет результата запуска.')
   }
   const record = outcome as Record<string, unknown>
-  if (record.kind !== 'structured' || typeof record.sessionId !== 'string') {
+  if (
+    record.kind !== 'structured' ||
+    typeof record.sessionId !== 'string' ||
+    !record.sessionId.trim()
+  ) {
     throw new Error('Orca открыла чат не как Native Chat OpenCode.')
   }
   return { orcaSessionId: record.sessionId }
