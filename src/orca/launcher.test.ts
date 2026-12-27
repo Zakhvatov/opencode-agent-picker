@@ -49,4 +49,13 @@ test('refuses a launch that fell back to a terminal or returned broken JSON', as
     run: async () => ({ stdout: 'not json', stderr: '' })
   })
   await assert.rejects(() => broken.launch('/tmp'), /не JSON/)
+
+  const refused = new OrcaCliLauncher({
+    binary: '/fake/orca',
+    run: async () => ({
+      stdout: JSON.stringify({ ok: false, error: { message: 'workspace is gone' } }),
+      stderr: ''
+    })
+  })
+  await assert.rejects(() => refused.launch('/tmp'), /workspace is gone/)
 })

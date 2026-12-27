@@ -23,10 +23,19 @@ const state = atom<PickerState | null>(null)
 const loading = atom(true)
 const applying = atom(false)
 const starting = atom(false)
+const started = atom<{ agentId: string; sessionId: string | null } | null>(null)
 const localError = atom<PickerProblem | null>(null)
 const actionError = atom<PickerProblem | null>(null)
 
 const REQUEST_TIMEOUT_MS = 60_000
+let loadSequence = 0
+
+function applyState(next: PickerState): boolean {
+  const previous = read(state)
+  if (previous && next.updatedAt < previous.updatedAt) return false
+  set(state, next)
+  return true
+}
 
 function chatLabel(chat: PickerChat, chats: PickerChat[]): string {
   if (chat.title) {
@@ -37,26 +46,25 @@ function chatLabel(chat: PickerChat, chats: PickerChat[]): string {
   return chat.sessionId.slice(0, 16)
 }
 
-async function refresh(): Promise<void> {
+async function refresh(resetStarted = false): Promise<void> {
+  const sequence = ++loadSequence
+  if (resetStarted) set(started, null)
   set(loading, true)
   set(actionError, null)
   set(localError, null)
   try {
-    const next = await plugin.request(
-      'picker.load',
-      { force: true },
-      { timeoutMs: REQUEST_TIMEOUT_MS }
-    )
-    set(state, next)
+    const next = await plugin.request('picker.load', {}, { timeoutMs: REQUEST_TIMEOUT_MS })
+    if (sequence === loadSequence) applyState(next)
   } catch (cause) {
-    set(localError, problemFromUnknown(cause))
+    if (sequence === loadSequence) set(localError, problemFromUnknown(cause))
   } finally {
-    set(loading, false)
+    if (sequence === loadSequence) set(loading, false)
   }
 }
 
 async function selectChat(sessionId: string): Promise<void> {
   if (!sessionId) return
+  const sequence = ++loadSequence
   set(loading, true)
   set(actionError, null)
   set(localError, null)
@@ -66,11 +74,11 @@ async function selectChat(sessionId: string): Promise<void> {
       { sessionId },
       { timeoutMs: REQUEST_TIMEOUT_MS }
     )
-    set(state, next)
+    if (sequence === loadSequence) set(state, next)
   } catch (cause) {
-    set(localError, problemFromUnknown(cause))
+    if (sequence === loadSequence) set(localError, problemFromUnknown(cause))
   } finally {
-    set(loading, false)
+    if (sequence === loadSequence) set(loading, false)
   }
 }
 
@@ -90,6 +98,8 @@ async function startNewChat(agentId: string): Promise<void> {
         code: result.errorCode ?? 'LAUNCH_FAILED',
         message: result.message ?? 'Не удалось открыть новый чат с выбранным агентом.'
       })
+    } else {
+      set(started, { agentId: result.agentId ?? agentId, sessionId: result.sessionId ?? null })
     }
   } catch (cause) {
     set(actionError, problemFromUnknown(cause))
@@ -100,7 +110,7 @@ async function startNewChat(agentId: string): Promise<void> {
 
 async function chooseAgent(agentId: string): Promise<void> {
   const current = read(state)
-  if (!current?.selectedChatId || !agentId || read(applying)) return
+  if (!current?.selectedChatId || !agentId || read(applying) || read(starting)) return
   if (agentId === current.currentAgentId) return
   set(applying, true)
   set(actionError, null)
@@ -126,10 +136,12 @@ async function chooseAgent(agentId: string): Promise<void> {
 
 /** Runs once before the first render; subscriptions end with the panel. */
 export function setup(ctx: PanelContext): void {
+  set(started, null)
   ctx.subscriptions.push(
     plugin.on('picker.changed', (payload) => {
-      set(state, payload)
+      if (applyState(payload) && payload.chats.length > 0) set(started, null)
       set(loading, false)
+      set(localError, null)
     })
   )
   void refresh()
@@ -142,6 +154,7 @@ export default function Panel() {
   const isStarting = read(starting)
   const local = read(localError)
   const action = read(actionError)
+  const launched = read(started)
   const error = action ?? local ?? current?.error ?? null
 
   const agents = current?.agents ?? []
@@ -151,7 +164,10 @@ export default function Panel() {
       : undefined
   const selectedChat =
     current?.chats.find((chat) => chat.sessionId === current.selectedChatId) ?? null
-  const canStartChat = !!current && current.chats.length === 0
+  const canStartChat = !!current && current.chats.length === 0 && !current.error && !launched
+  const launchedAgentName =
+    launched && agents.find((agent) => agent.id === launched.agentId)?.name
+  const launchedLabel = launchedAgentName ?? launched?.agentId ?? ''
 
   return (
     <Stack gap="md">
@@ -163,7 +179,7 @@ export default function Panel() {
           variant="ghost"
           disabled={isLoading || isApplying || isStarting}
           onPress={() => {
-            void refresh()
+            void refresh(true)
           }}
         />
       </Row>
@@ -199,7 +215,19 @@ export default function Panel() {
 
       {current && current.workspace && current.error?.code !== 'REMOTE_WORKSPACE' ? (
         <>
-          {current.chats.length === 0 ? (
+          {current.ignoredChats > 0 ? (
+            <Text muted size="xs">
+              Пропущено чатов Orca без идентификатора сессии OpenCode: {current.ignoredChats}.
+            </Text>
+          ) : null}
+
+          {current.chats.length === 0 && launched ? (
+            <Text muted size="xs">
+              Чат открыт с агентом {launchedLabel}. После первого сообщения он появится в панели.
+            </Text>
+          ) : null}
+
+          {current.chats.length === 0 && !launched ? (
             <Text muted size="xs">
               Нажмите на агента, чтобы открыть новый Native Chat с ним.
             </Text>
@@ -243,6 +271,7 @@ export default function Panel() {
                     current={agent.id === currentAgentId}
                     disabled={
                       (!selectedChat && !canStartChat) ||
+                      selectedChat?.unavailable === true ||
                       isApplying ||
                       isStarting ||
                       isLoading

@@ -1,4 +1,4 @@
-import { defaultMessage, problem } from '../problems'
+import { defaultMessage, knownProblemCode, problem } from '../problems'
 import type { PickerProblemCode } from '../protocol'
 
 export class OpenCodeError extends Error {
@@ -13,14 +13,9 @@ export class OpenCodeError extends Error {
 
 export function toOpenCodeProblem(error: unknown): { code: PickerProblemCode; message: string } {
   if (error instanceof OpenCodeError) return problem(error.code, error.message)
-  if (isErrorLike(error)) {
-    if (error.code === 'ENOENT') return problem('OPENCODE_NOT_FOUND')
-    if (error.code === 'ABORT_ERR' || error.name === 'AbortError') return problem('CANCELLED')
-    if (error.name === 'TimeoutError' || error.killed === true || error.code === 'ETIMEDOUT') {
-      return problem('OPENCODE_TIMEOUT')
-    }
-    return problem('OPENCODE_UNAVAILABLE')
-  }
+  const known = knownProblemCode(error)
+  if (known) return problem(known)
+  if (isErrorLike(error)) return problem('OPENCODE_UNAVAILABLE')
   return problem('UNKNOWN')
 }
 

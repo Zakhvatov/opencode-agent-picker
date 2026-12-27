@@ -1,8 +1,8 @@
 import { OpenCodeError } from './opencode/errors'
 import { isAgentId, isSessionId } from './opencode/client'
 import type { OpenCodeService } from './opencode/types'
-import type { NativeChatLauncher } from './orca/launcher'
-import { isRecord, problem, problemFromUnknown } from './problems'
+import type { NativeChatLaunch, NativeChatLauncher } from './orca/launcher'
+import { isAbortError, isRecord, problem, problemFromUnknown } from './problems'
 import type {
   PickerAgent,
   PickerApplyResult,
@@ -50,13 +50,14 @@ export type PickerDeps = {
   opencode: OpenCodeService
   launcher?: NativeChatLauncher
   now?: () => number
-  delay?: (ms: number) => Promise<void>
+  delay?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 export type LoadOptions = { signal?: AbortSignal }
 export type ApplyOutcome = { result: PickerApplyResult; state: PickerState | null }
 
 const CHAT_READ_CONCURRENCY = 4
+const MAX_CHAT_READS = 25
 
 function selectionKey(workspaceId: string): string {
   return `picker.selectedChat.${workspaceId}`
@@ -71,6 +72,7 @@ function emptyState(now: number, error: PickerProblem | null, workspace: PickerW
     currentAgentId: null,
     error,
     opencodeVersion: null,
+    ignoredChats: 0,
     updatedAt: now
   }
 }
@@ -133,6 +135,39 @@ function isLocalHost(hostId: string | null | undefined): boolean {
   return !hostId || hostId === 'local'
 }
 
+type ResolvedWorkspace =
+  | { ok: true; row: WorkspaceRow; workspace: PickerWorkspace }
+  | { ok: false; workspace: PickerWorkspace | null; error: PickerProblem }
+
+async function resolveLocalWorkspace(host: PickerHost): Promise<ResolvedWorkspace> {
+  const context = await host.readContext()
+  if (!context?.workspaceId) {
+    return { ok: false, workspace: null, error: problem('NO_WORKSPACE') }
+  }
+  const workspaces = await host.listWorkspaces()
+  const row = workspaces.find((item) => item.id === context.workspaceId)
+  if (!row) {
+    return { ok: false, workspace: null, error: problem('NO_WORKSPACE', 'Workspace не найден в списке Orca.') }
+  }
+  const workspace: PickerWorkspace = {
+    id: row.id,
+    name: row.name || context.displayName || row.path,
+    branch: row.branch ?? context.branch ?? '',
+    path: row.path
+  }
+  if (!isLocalHost(row.hostId)) {
+    return {
+      ok: false,
+      workspace,
+      error: problem(
+        'REMOTE_WORKSPACE',
+        `Workspace на хосте ${row.hostId}. Первая версия плагина работает только с локальными workspace.`
+      )
+    }
+  }
+  return { ok: true, row, workspace }
+}
+
 export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {}): Promise<PickerState> {
   const now = deps.now ?? Date.now
   const { host, opencode } = deps
@@ -140,34 +175,12 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
   let workspace: PickerWorkspace | null = null
 
   try {
-    const context = await host.readContext()
-    if (!context?.workspaceId) {
-      return emptyState(now(), problem('NO_WORKSPACE'))
+    const resolved = await resolveLocalWorkspace(host)
+    if (!resolved.ok) {
+      return emptyState(now(), resolved.error, resolved.workspace)
     }
-
-    const workspaces = await host.listWorkspaces()
-    const row = workspaces.find((item) => item.id === context.workspaceId)
-    if (!row) {
-      return emptyState(now(), problem('NO_WORKSPACE', 'Workspace не найден в списке Orca.'))
-    }
-
-    workspace = {
-      id: row.id,
-      name: row.name || context.displayName || row.path,
-      branch: row.branch ?? context.branch ?? '',
-      path: row.path
-    }
-
-    if (!isLocalHost(row.hostId)) {
-      return emptyState(
-        now(),
-        problem(
-          'REMOTE_WORKSPACE',
-          `Workspace на хосте ${row.hostId}. Первая версия плагина работает только с локальными workspace.`
-        ),
-        workspace
-      )
-    }
+    const { row } = resolved
+    workspace = resolved.workspace
 
     let error: PickerProblem | null = null
     let chatRows: OrcaAgentRow[] = []
@@ -179,6 +192,17 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
 
     const orca = chatsFromOrca(chatRows)
     const chats = orca.chats
+
+    let storedSelection: unknown = null
+    try {
+      storedSelection = await host.getStorage(selectionKey(workspace.id))
+    } catch {
+      storedSelection = null
+    }
+    const storedChatId =
+      typeof storedSelection === 'string' && chats.some((chat) => chat.sessionId === storedSelection)
+        ? storedSelection
+        : null
 
     let opencodeVersion: string | null = null
     let agents: PickerAgent[] = []
@@ -200,15 +224,23 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
         error = error ?? problemFromUnknown(cause)
       }
 
+      const selectedFirst = storedChatId
+        ? [
+            ...chats.filter((chat) => chat.sessionId === storedChatId),
+            ...chats.filter((chat) => chat.sessionId !== storedChatId)
+          ]
+        : chats
       const reads = await mapLimit(
-        chats,
+        selectedFirst.slice(0, MAX_CHAT_READS),
         CHAT_READ_CONCURRENCY,
         async (chat) => {
           try {
             const session = await opencode.getSession(chat.sessionId, { signal })
             return { chat, session, error: null as PickerProblem | null }
           } catch (cause) {
-            return { chat, session: null, error: problemFromUnknown(cause) }
+            const issue = problemFromUnknown(cause)
+            if (issue.code === 'CANCELLED') throw new OpenCodeError('CANCELLED')
+            return { chat, session: null, error: issue }
           }
         },
         signal
@@ -220,7 +252,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
           read.chat.title = read.session.title ?? read.chat.title
           read.chat.unavailable = false
         } else {
-          read.chat.unavailable = true
+          read.chat.unavailable = read.error?.code === 'SESSION_NOT_FOUND'
           if (read.error && read.error.code !== 'SESSION_NOT_FOUND' && !error) {
             error = read.error
           }
@@ -235,17 +267,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
       )
     }
 
-    let storedSelection: unknown = null
-    try {
-      storedSelection = await host.getStorage(selectionKey(workspace.id))
-    } catch {
-      storedSelection = null
-    }
-
-    let selectedChatId =
-      typeof storedSelection === 'string' && chats.some((chat) => chat.sessionId === storedSelection)
-        ? storedSelection
-        : null
+    let selectedChatId = storedChatId
     if (!selectedChatId && chats.length === 1) selectedChatId = chats[0].sessionId
     const selected = chats.find((chat) => chat.sessionId === selectedChatId) ?? null
 
@@ -257,6 +279,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
       currentAgentId: selected?.currentAgentId ?? null,
       error,
       opencodeVersion,
+      ignoredChats: orca.invalidCount,
       updatedAt: now()
     }
   } catch (cause) {
@@ -269,10 +292,10 @@ export async function selectChat(
   sessionId: string,
   options: LoadOptions = {}
 ): Promise<PickerState> {
-  let state = await loadPickerState(deps, options)
   if (!isSessionId(sessionId)) {
-    return { ...state, error: problem('INVALID_INPUT', 'Некорректный id сессии.') }
+    return emptyState((deps.now ?? Date.now)(), problem('INVALID_INPUT', 'Некорректный id сессии.'))
   }
+  const state = await loadPickerState(deps, options)
   if (!state.workspace) return state
   if (!state.chats.some((chat) => chat.sessionId === sessionId)) {
     return {
@@ -289,17 +312,48 @@ export async function selectChat(
   }
 
   const selected = state.chats.find((chat) => chat.sessionId === sessionId) ?? null
-  state = {
+  if (
+    selected &&
+    selected.currentAgentId === null &&
+    !selected.unavailable &&
+    state.opencodeVersion
+  ) {
+    try {
+      const session = await deps.opencode.getSession(sessionId, { signal: options.signal })
+      selected.currentAgentId = session.agent
+      selected.title = session.title ?? selected.title
+    } catch (cause) {
+      const issue = problemFromUnknown(cause)
+      if (issue.code === 'SESSION_NOT_FOUND') selected.unavailable = true
+      else if (issue.code !== 'CANCELLED') storageError = storageError ?? issue
+    }
+  }
+
+  return {
     ...state,
     selectedChatId: sessionId,
     currentAgentId: selected?.currentAgentId ?? null,
-    error: state.error ?? storageError
+    error: storageError ?? state.error,
+    updatedAt: (deps.now ?? Date.now)()
   }
-  return state
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>()
+  if (signal?.aborted) {
+    reject(new OpenCodeError('CANCELLED'))
+    return promise
+  }
+  const onAbort = () => {
+    clearTimeout(timer)
+    reject(new OpenCodeError('CANCELLED'))
+  }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', onAbort)
+    resolve()
+  }, ms)
+  signal?.addEventListener('abort', onAbort, { once: true })
+  return promise
 }
 
 export async function startChat(
@@ -320,19 +374,9 @@ export async function startChat(
   })
 
   try {
-    const context = await deps.host.readContext()
-    if (!context?.workspaceId) return fail(problem('NO_WORKSPACE'))
-    const workspaces = await deps.host.listWorkspaces()
-    const row = workspaces.find((item) => item.id === context.workspaceId)
-    if (!row) return fail(problem('NO_WORKSPACE', 'Workspace не найден в списке Orca.'))
-    if (!isLocalHost(row.hostId)) {
-      return fail(
-        problem(
-          'REMOTE_WORKSPACE',
-          `Workspace на хосте ${row.hostId}. Первая версия плагина работает только с локальными workspace.`
-        )
-      )
-    }
+    const resolved = await resolveLocalWorkspace(deps.host)
+    if (!resolved.ok) return fail(resolved.error)
+    const { row } = resolved
     if (!deps.launcher) {
       return fail(problem('LAUNCH_FAILED', 'Запуск нового Native Chat не настроен.'))
     }
@@ -346,9 +390,11 @@ export async function startChat(
     const before = await deps.opencode.listSessions(row.path, { signal })
     const beforeIds = new Set(before.map((session) => session.id))
 
+    let launch: NativeChatLaunch
     try {
-      await deps.launcher.launch(row.path, { signal })
+      launch = await deps.launcher.launch(row.path, { signal })
     } catch (cause) {
+      if (signal?.aborted || isAbortError(cause)) return fail(problem('CANCELLED'))
       return fail(
         problem(
           'LAUNCH_FAILED',
@@ -356,23 +402,35 @@ export async function startChat(
         )
       )
     }
+    if (!launch.orcaSessionId.trim()) {
+      return fail(problem('LAUNCH_FAILED', 'Orca CLI не вернула идентификатор открытого чата.'))
+    }
 
     const pause = deps.delay ?? wait
     const attempts = 40
-    let newSessionId: string | null = null
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      if (signal?.aborted) return fail(problem('CANCELLED'))
-      const sessions = await deps.opencode.listSessions(row.path, { signal })
-      const fresh = sessions
+    const freshFrom = (sessions: { id: string; created: number | null }[]) =>
+      sessions
         .filter((session) => !beforeIds.has(session.id))
         .sort((a, b) => (b.created ?? 0) - (a.created ?? 0))
-      if (fresh.length > 0) {
-        newSessionId = fresh[0].id
+    let candidate: string | null = null
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (signal?.aborted) return fail(problem('CANCELLED'))
+      const fresh = freshFrom(await deps.opencode.listSessions(row.path, { signal }))
+      if (fresh.length > 1) {
+        return fail(
+          problem(
+            'LAUNCH_FAILED',
+            'После запуска появилось несколько новых сессий OpenCode. Не переключаю агента, чтобы не изменить чужой чат.'
+          )
+        )
+      }
+      if (fresh.length === 1) {
+        candidate = fresh[0].id
         break
       }
-      if (attempt < attempts - 1) await pause(250)
+      if (attempt < attempts - 1) await pause(250, signal)
     }
-    if (!newSessionId) {
+    if (!candidate) {
       return fail(
         problem(
           'LAUNCH_FAILED',
@@ -381,8 +439,20 @@ export async function startChat(
       )
     }
 
+    await pause(250, signal)
+    const confirmedFresh = freshFrom(await deps.opencode.listSessions(row.path, { signal }))
+    if (confirmedFresh.length !== 1 || confirmedFresh[0].id !== candidate) {
+      return fail(
+        problem(
+          'LAUNCH_FAILED',
+          'Не удалось однозначно определить сессию нового чата OpenCode: появились другие новые сессии. Закройте лишний чат и попробуйте снова.'
+        )
+      )
+    }
+    const newSessionId = candidate
+
     await deps.opencode.switchAgent(newSessionId, agentId, { signal })
-    const confirmed = await deps.opencode.getSession(newSessionId, { signal })
+    const confirmed = await deps.opencode.getSession(newSessionId)
     if (confirmed.agent !== agentId) {
       return fail(
         problem(
@@ -423,19 +493,9 @@ export async function applyAgent(
   }
 
   try {
-    const context = await deps.host.readContext()
-    if (!context?.workspaceId) return fail(problem('NO_WORKSPACE'))
-    const workspaces = await deps.host.listWorkspaces()
-    const row = workspaces.find((item) => item.id === context.workspaceId)
-    if (!row) return fail(problem('NO_WORKSPACE', 'Workspace не найден в списке Orca.'))
-    if (!isLocalHost(row.hostId)) {
-      return fail(
-        problem(
-          'REMOTE_WORKSPACE',
-          `Workspace на хосте ${row.hostId}. Первая версия плагина работает только с локальными workspace.`
-        )
-      )
-    }
+    const resolved = await resolveLocalWorkspace(deps.host)
+    if (!resolved.ok) return fail(resolved.error)
+    const { row } = resolved
 
     await deps.opencode.version({ signal })
     const orcaRows = await deps.host.listAgents(row.id)
@@ -450,7 +510,7 @@ export async function applyAgent(
     }
 
     await deps.opencode.switchAgent(sessionId, agentId, { signal })
-    const confirmed = await deps.opencode.getSession(sessionId, { signal })
+    const confirmed = await deps.opencode.getSession(sessionId)
     if (confirmed.agent !== agentId) {
       return fail(
         problem(
@@ -460,12 +520,7 @@ export async function applyAgent(
       )
     }
 
-    let state: PickerState | null = null
-    try {
-      state = await loadPickerState(deps, { signal })
-    } catch {
-      state = null
-    }
+    const state = await loadPickerState(deps)
     return { result: { ok: true, currentAgentId: confirmed.agent }, state }
   } catch (cause) {
     return fail(cause)

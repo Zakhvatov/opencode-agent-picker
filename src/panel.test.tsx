@@ -29,6 +29,7 @@ function makeState(overrides: Partial<PickerState> = {}): PickerState {
     currentAgentId: 'build',
     error: null,
     opencodeVersion: '2.6.7',
+    ignoredChats: 0,
     updatedAt: 1000,
     ...overrides
   }
@@ -190,6 +191,8 @@ test('clicking an agent without a Native Chat starts a new chat with it', async 
   assert.equal(plan.disabled, false)
   await view.press({ label: 'Build' })
   assert.deepEqual(started, ['build'])
+  assert.ok(view.find({ text: /Чат открыт с агентом Build/ }))
+  assert.equal(view.find({ type: 'ListItem', label: 'Plan' })?.disabled, true)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -206,6 +209,53 @@ test('shows a local error when the worker request fails', async () => {
   const view = await mount(panel, { host })
   assert.ok(view.find({ type: 'Callout', text: /worker is not running/ }))
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('blocks starting a new chat when the only Orca chats lack a session id', async () => {
+  const state = makeState({
+    error: {
+      code: 'CHAT_SESSION_ID_UNSUPPORTED',
+      message: 'Orca вернула Native Chat без идентификатора сессии OpenCode вида ses_...'
+    },
+    chats: [],
+    selectedChatId: null,
+    currentAgentId: null
+  })
+  const started: string[] = []
+  const host = mockHost({
+    requests: {
+      'picker.load': () => state,
+      'picker.startChat': ({ agentId }) => {
+        started.push(agentId)
+        return { ok: true, sessionId: 'ses_new', agentId }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.find({ type: 'ListItem', label: 'Plan' })?.disabled, true)
+  assert.deepEqual(started, [])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('keeps an action error when a background state update arrives', async () => {
+  const state = makeState()
+  const host = mockHost({
+    requests: {
+      'picker.load': () => state,
+      'picker.applyAgent': () => ({
+        ok: false,
+        errorCode: 'AGENT_NOT_FOUND',
+        message: 'Нет такого агента'
+      })
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ label: 'Plan' })
+  assert.ok(view.find({ type: 'Callout', text: /Нет такого агента/ }))
+  await view.post('picker.changed', state)
+  assert.ok(view.find({ type: 'Callout', text: /Нет такого агента/ }))
   await view.unmount()
 })
 

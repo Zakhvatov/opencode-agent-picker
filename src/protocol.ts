@@ -53,6 +53,7 @@ export type PickerState = {
   currentAgentId: string | null
   error: PickerProblem | null
   opencodeVersion: string | null
+  ignoredChats: number
   updatedAt: number
 }
 
@@ -71,7 +72,7 @@ export type PickerStartResult = {
   message?: string
 }
 
-export type PickerLoadInput = { force?: boolean }
+export type PickerLoadInput = Record<string, never>
 
 declare module 'orca' {
   interface PluginRequests {

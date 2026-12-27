@@ -3,7 +3,7 @@
   "id": "opencode-agent-picker",
   "name": "OpenCode Agent Picker",
   "version": "0.1.0",
-  "description": "Choose the OpenCode agent for an existing Orca Native Chat without losing its history.",
+  "description": "Choose the OpenCode agent for an Orca Native Chat without losing its history, or start a new chat with it.",
   "engines": {
     "orca": ">=1.4.324"
   },

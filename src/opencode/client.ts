@@ -1,7 +1,9 @@
-import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
+import { execFile, spawn, type ChildProcessLike } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join, resolve as resolvePath } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { resolveExecutable } from '../binary'
 import { OpenCodeError, toOpenCodeProblem } from './errors'
 import type {
   AgentChangeEvent,
@@ -15,8 +17,8 @@ import type {
 const API_TIMEOUT_MS = 12_000
 const VERSION_TIMEOUT_MS = 5_000
 const MAX_BUFFER = 2 * 1024 * 1024
-const SESSION_ID = /^ses[A-Za-z0-9_-]{1,500}$/
-const VERSION = /v?(\d+)\.(\d+)\.(\d+)/
+const SESSION_ID = /^ses_[A-Za-z0-9_-]{1,500}$/
+const VERSION_LINE = /^(?:opencode\s+)?v?(\d+)\.(\d+)\.(\d+)$/i
 
 type ExecResult = { stdout: string; stderr: string }
 type ExecError = {
@@ -39,6 +41,7 @@ export type ExecFileFn = (
   }
 ) => Promise<ExecResult>
 type SpawnFn = typeof spawn
+type SpawnedChild = ChildProcessLike
 
 export type OpenCodeClientOptions = {
   binary?: string
@@ -83,51 +86,67 @@ function parseJson(stdout: string): unknown {
   }
 }
 
-function isExecutable(path: string): boolean {
-  try {
-    if (!existsSync(path)) return false
-    accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
 /** Finds the CLI even when the GUI app starts the worker with a short PATH. */
 export function resolveOpenCodeBinary(): string {
-  const fromEnv = process.env.OPENCODE_BIN?.trim()
-  if (fromEnv) return fromEnv
-
-  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  const candidates = [
-    ...pathDirs.map((dir) => join(dir, 'opencode')),
+  return resolveExecutable('OPENCODE_BIN', 'opencode', [
     '/opt/homebrew/bin/opencode',
     '/usr/local/bin/opencode',
     join(homedir(), '.opencode', 'bin', 'opencode'),
     join(homedir(), '.local', 'bin', 'opencode')
-  ]
-  for (const candidate of candidates) {
-    if (isExecutable(candidate)) return candidate
-  }
-  return 'opencode'
+  ])
 }
 
 export function parseVersion(output: string): string {
-  const match = VERSION.exec(output)
-  if (!match) {
-    throw new OpenCodeError('BAD_RESPONSE', 'Не удалось прочитать версию OpenCode.')
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const match = VERSION_LINE.exec(line)
+    if (match) return `${match[1]}.${match[2]}.${match[3]}`
   }
-  return `${match[1]}.${match[2]}.${match[3]}`
+  throw new OpenCodeError('BAD_RESPONSE', 'Не удалось прочитать версию OpenCode.')
 }
 
 function assertSupportedVersion(version: string): void {
   const major = Number(version.split('.')[0])
-  if (!Number.isFinite(major) || major < 2) {
+  if (!Number.isFinite(major) || major !== 2) {
     throw new OpenCodeError(
       'OPENCODE_UNSUPPORTED',
       `Нужен OpenCode 2.x, установлен ${version}.`
     )
   }
+}
+
+function normalizeDirectory(directory: string): string {
+  try {
+    return realpathSync(directory)
+  } catch {
+    return resolvePath(directory)
+  }
+}
+
+function waitForAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    void promise.catch(() => {})
+    return Promise.reject(new OpenCodeError('CANCELLED'))
+  }
+  const { promise: result, resolve, reject } = Promise.withResolvers<T>()
+  const onAbort = () => {
+    signal.removeEventListener('abort', onAbort)
+    reject(new OpenCodeError('CANCELLED'))
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  promise.then(
+    (value) => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(value)
+    },
+    (error: unknown) => {
+      signal.removeEventListener('abort', onAbort)
+      reject(error)
+    }
+  )
+  return result
 }
 
 export function isSessionId(value: unknown): value is string {
@@ -203,9 +222,14 @@ function errorFromExec(error: unknown): OpenCodeError {
   ) {
     return new OpenCodeError(code.code)
   }
+  const detail =
+    upstreamMessage ||
+    stderr.trim() ||
+    stdout.trim() ||
+    (typeof info.message === 'string' ? info.message.trim() : '')
   return new OpenCodeError(
     code.code,
-    upstreamMessage ? upstreamMessage.slice(0, 300) : 'OpenCode CLI завершился с ошибкой.'
+    detail ? detail.slice(0, 300) : 'OpenCode CLI завершился с ошибкой.'
   )
 }
 
@@ -232,7 +256,8 @@ export class OpenCodeClient implements OpenCodeService {
   private readonly exec: ExecFileFn
   private readonly spawnProcess: SpawnFn
   private readonly apiTimeoutMs: number
-  private versionPromise: Promise<string> | null = null
+  private versionValue: string | null = null
+  private versionRun: Promise<string> | null = null
 
   constructor(options: OpenCodeClientOptions = {}) {
     this.binary = options.binary ?? resolveOpenCodeBinary()
@@ -261,19 +286,21 @@ export class OpenCodeClient implements OpenCodeService {
   }
 
   async version(options?: CallOptions): Promise<string> {
-    if (!this.versionPromise) {
-      this.versionPromise = this.run(['--version'], VERSION_TIMEOUT_MS, options)
+    if (options?.signal?.aborted) throw new OpenCodeError('CANCELLED')
+    if (this.versionValue !== null) return this.versionValue
+    if (!this.versionRun) {
+      this.versionRun = this.run(['--version'], VERSION_TIMEOUT_MS)
         .then((result) => {
           const version = parseVersion(result.stdout)
           assertSupportedVersion(version)
+          this.versionValue = version
           return version
         })
-        .catch((error: unknown) => {
-          this.versionPromise = null
-          throw error
+        .finally(() => {
+          this.versionRun = null
         })
     }
-    return this.versionPromise
+    return waitForAbort(this.versionRun, options?.signal)
   }
 
   async listAgents(directory: string, options?: CallOptions): Promise<OpenCodeAgent[]> {
@@ -324,11 +351,13 @@ export class OpenCodeClient implements OpenCodeService {
     if (!isJsonRecord(response) || !Array.isArray(response.data)) {
       throw new OpenCodeError('BAD_RESPONSE', 'В ответе /api/session нет массива data.')
     }
+    const normalizedDirectory = normalizeDirectory(directory)
     const sessions: OpenCodeSessionSummary[] = []
     for (const item of response.data) {
       if (!isJsonRecord(item) || !isSessionId(item.id)) continue
       const location = isJsonRecord(item.location) ? item.location : null
-      if (!location || location.directory !== directory) continue
+      if (!location || typeof location.directory !== 'string') continue
+      if (normalizeDirectory(location.directory) !== normalizedDirectory) continue
       const time = isJsonRecord(item.time) ? item.time : null
       sessions.push({
         id: item.id,
@@ -359,23 +388,29 @@ export class OpenCodeClient implements OpenCodeService {
 
   watchAgentEvents(onChange: (event: AgentChangeEvent) => void): { dispose(): void } {
     let disposed = false
-    let child: ReturnType<SpawnFn> | null = null
+    let child: SpawnedChild | null = null
     let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let retryDelayMs = 5_000
     let buffer = ''
+    let decoder = new StringDecoder('utf8')
 
     const scheduleRetry = () => {
       if (disposed || retryTimer) return
+      const delay = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 60_000)
       retryTimer = setTimeout(() => {
         retryTimer = null
         start()
-      }, 5_000)
+      }, delay)
     }
 
     const start = () => {
       if (disposed) return
       buffer = ''
+      decoder = new StringDecoder('utf8')
+      let thisChild: SpawnedChild
       try {
-        child = this.spawnProcess(this.binary, ['api', 'GET', '/api/event'], {
+        thisChild = this.spawnProcess(this.binary, ['api', 'GET', '/api/event'], {
           env: process.env,
           windowsHide: true
         })
@@ -383,23 +418,32 @@ export class OpenCodeClient implements OpenCodeService {
         scheduleRetry()
         return
       }
-      child.stdout?.on('data', (chunk: unknown) => {
-        buffer += String(chunk)
+      child = thisChild
+      const isCurrent = () => !disposed && child === thisChild
+      thisChild.stderr?.on('data', () => {})
+      thisChild.stdout?.on('data', (chunk: unknown) => {
+        if (!isCurrent()) return
+        buffer += decoder.write(chunk)
         if (buffer.length > 512 * 1024) buffer = buffer.slice(-256 * 1024)
         let newline = buffer.indexOf('\n')
         while (newline >= 0) {
           const line = buffer.slice(0, newline)
           buffer = buffer.slice(newline + 1)
           const event = parseAgentEventLine(line)
-          if (event) onChange(event)
+          if (event) {
+            retryDelayMs = 5_000
+            onChange(event)
+          }
           newline = buffer.indexOf('\n')
         }
       })
-      child.on('error', () => {
+      thisChild.on('error', () => {
+        if (!isCurrent()) return
         child = null
         scheduleRetry()
       })
-      child.on('exit', () => {
+      thisChild.on('exit', () => {
+        if (!isCurrent()) return
         child = null
         scheduleRetry()
       })
@@ -409,15 +453,18 @@ export class OpenCodeClient implements OpenCodeService {
     return {
       dispose() {
         disposed = true
-        if (retryTimer) clearTimeout(retryTimer)
-        retryTimer = null
+        if (retryTimer) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
         if (child) {
+          const current = child
+          child = null
           try {
-            child.kill()
+            current.kill()
           } catch {
             // The stream may already be closed.
           }
-          child = null
         }
       }
     }

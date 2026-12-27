@@ -233,6 +233,17 @@ test('a missing OpenCode session marks the chat unavailable without a global err
   assert.equal(state.chats[0].currentAgentId, null)
 })
 
+test('a transient session read error is not shown as a missing session', async () => {
+  const host = makeHost()
+  const { service } = makeOpenCode({
+    sessions: { ses_abc: new OpenCodeError('OPENCODE_TIMEOUT') }
+  })
+  const state = await loadPickerState({ host: host.host, opencode: service, now: () => NOW })
+  assert.equal(state.error?.code, 'OPENCODE_TIMEOUT')
+  assert.equal(state.chats[0].unavailable, false)
+  assert.equal(state.chats[0].currentAgentId, null)
+})
+
 test('selectChat persists the choice for the workspace', async () => {
   const host = makeHost({ agents: [nativeChat('ses_abc'), nativeChat('ses_def')] })
   const { service } = makeOpenCode({
@@ -370,7 +381,7 @@ test('startChat opens a new chat, waits for the OpenCode session and sets the ag
   )
   assert.deepEqual(result, { ok: true, sessionId: 'ses_new', agentId: 'plan' })
   assert.deepEqual(launched, [PATH])
-  assert.deepEqual(calls.listSessions, [PATH, PATH])
+  assert.deepEqual(calls.listSessions, [PATH, PATH, PATH])
   assert.deepEqual(calls.switchAgent, [['ses_new', 'plan']])
 })
 
@@ -441,4 +452,146 @@ test('startChat reports LAUNCH_FAILED when Orca CLI refuses to launch', async ()
   assert.equal(result.ok, false)
   assert.equal(result.errorCode, 'LAUNCH_FAILED')
   assert.match(result.message ?? '', /orca CLI failed/)
+})
+
+test('startChat refuses to switch when several new sessions appear', async () => {
+  let afterLaunch = false
+  const { host } = makeHost({ agents: [] })
+  const { service, calls } = makeOpenCode({
+    sessionList: () => [
+      { id: 'ses_old', agent: 'build', title: 'Old', created: 1 },
+      ...(afterLaunch
+        ? [
+            { id: 'ses_new_a', agent: null, title: null, created: 2 },
+            { id: 'ses_new_b', agent: null, title: null, created: 3 }
+          ]
+        : [])
+    ]
+  })
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch() {
+          afterLaunch = true
+          return { orcaSessionId: 'orca-1' }
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'LAUNCH_FAILED')
+  assert.equal(calls.switchAgent.length, 0)
+})
+
+test('startChat refuses a candidate when another new session appears during confirmation', async () => {
+  let launched = false
+  let polls = 0
+  const { host } = makeHost({ agents: [] })
+  const { service, calls } = makeOpenCode({
+    sessionList: () => {
+      if (!launched) return [{ id: 'ses_old', agent: 'build', title: 'Old', created: 1 }]
+      polls++
+      return [
+        { id: 'ses_old', agent: 'build', title: 'Old', created: 1 },
+        { id: 'ses_new_a', agent: null, title: null, created: 2 },
+        ...(polls > 1 ? [{ id: 'ses_new_b', agent: null, title: null, created: 3 }] : [])
+      ]
+    }
+  })
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch() {
+          launched = true
+          return { orcaSessionId: 'orca-1' }
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'LAUNCH_FAILED')
+  assert.equal(calls.switchAgent.length, 0)
+})
+
+test('startChat maps launcher abort to CANCELLED', async () => {
+  const { host } = makeHost()
+  const { service } = makeOpenCode()
+  const abort = new Error('aborted')
+  abort.name = 'AbortError'
+  const result = await startChat(
+    {
+      host,
+      opencode: service,
+      delay: async () => {},
+      launcher: {
+        async launch() {
+          throw abort
+        }
+      }
+    },
+    { agentId: 'plan' }
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'CANCELLED')
+})
+
+test('applyAgent keeps success when the signal aborts after switching', async () => {
+  let agent = 'build'
+  const controller = new AbortController()
+  const { host } = makeHost()
+  const { service } = makeOpenCode({
+    sessions: {
+      get ses_abc() {
+        return { id: 'ses_abc', agent, title: null }
+      }
+    },
+    onSwitch: (_sessionId, agentId) => {
+      agent = agentId
+      controller.abort()
+    }
+  })
+  const outcome = await applyAgent(
+    { host, opencode: service, now: () => NOW },
+    { sessionId: 'ses_abc', agentId: 'plan' },
+    { signal: controller.signal }
+  )
+  assert.deepEqual(outcome.result, { ok: true, currentAgentId: 'plan' })
+})
+
+test('loadPickerState caps session reads and keeps the stored selection', async () => {
+  const chats = Array.from({ length: 30 }, (_, index) => nativeChat(`ses_chat_${index}`))
+  const sessions = Object.fromEntries(
+    chats.map((chat) => [chat.sessionId, { id: chat.sessionId, agent: 'build', title: null }])
+  )
+  const { host } = makeHost({
+    agents: chats,
+    stored: { 'picker.selectedChat.ws-1': 'ses_chat_29' }
+  })
+  const { service, calls } = makeOpenCode({ sessions })
+  const state = await loadPickerState({ host, opencode: service, now: () => NOW })
+  assert.equal(state.chats.length, 30)
+  assert.equal(state.selectedChatId, 'ses_chat_29')
+  assert.equal(state.currentAgentId, 'build')
+  assert.equal(calls.getSession.length, 25)
+  assert.ok(calls.getSession.includes('ses_chat_29'))
+})
+
+test('selectChat validates the id before loading state', async () => {
+  const { host, calls } = makeHost()
+  const { service } = makeOpenCode()
+  const state = await selectChat(
+    { host, opencode: service, now: () => NOW },
+    'bad'
+  )
+  assert.equal(state.error?.code, 'INVALID_INPUT')
+  assert.equal(calls.readContext, 0)
+  assert.equal(calls.setStorage.length, 0)
 })

@@ -33,7 +33,7 @@ function createHost(orca: OrcaWorkerApi): PickerHost {
   }
 }
 
-let deactivateCurrent: (() => void) | null = null
+const deactivators = new Set<() => void>()
 
 /**
  * Builds the worker with injectable OpenCode access, so tests can run the real handlers
@@ -52,6 +52,7 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
     let active = false
     let disposed = false
     let refreshTimer: ReturnType<typeof setTimeout> | null = null
+    let refreshAbort: AbortController | null = null
     let watcher: { dispose(): void } | null = null
     let refreshVersion = 0
 
@@ -62,11 +63,16 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
     const refreshNow = async (): Promise<void> => {
       if (disposed || !active) return
       const version = ++refreshVersion
+      refreshAbort?.abort()
+      const controller = new AbortController()
+      refreshAbort = controller
       try {
-        const state = await loadPickerState(pickerDeps)
+        const state = await loadPickerState(pickerDeps, { signal: controller.signal })
         if (version === refreshVersion) postState(state)
       } catch (cause) {
         orca.log(`picker refresh failed: ${problemFromUnknown(cause).message}`)
+      } finally {
+        if (refreshAbort === controller) refreshAbort = null
       }
     }
 
@@ -97,7 +103,14 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
     orca.panels.handle('picker.selectChat', async (input, context) => {
       markActive()
       const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : ''
-      return selectChat(pickerDeps, sessionId, { signal: context.signal })
+      refreshAbort?.abort()
+      refreshVersion++
+      const state = await selectChat(pickerDeps, sessionId, { signal: context.signal })
+      refreshVersion++
+      if (!context.signal.aborted && state.workspace && state.error?.code !== 'CANCELLED') {
+        postState(state)
+      }
+      return state
     })
 
     orca.panels.handle('picker.applyAgent', async (input, context) => {
@@ -112,7 +125,9 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
 
     orca.panels.handle('picker.startChat', async (input, context) => {
       markActive()
-      return startChat(pickerDeps, input, { signal: context.signal })
+      const result = await startChat(pickerDeps, input, { signal: context.signal })
+      if (result.ok) scheduleRefresh()
+      return result
     })
 
     disposables.push(
@@ -126,15 +141,20 @@ export function createWorker(deps: WorkerDeps): (orca: OrcaWorkerApi) => void {
       })
     )
 
-    deactivateCurrent = () => {
+    const dispose = () => {
+      if (disposed) return
       disposed = true
       if (refreshTimer) clearTimeout(refreshTimer)
       refreshTimer = null
+      refreshAbort?.abort()
+      refreshAbort = null
       watcher?.dispose()
       watcher = null
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
+      deactivators.delete(dispose)
     }
+    deactivators.add(dispose)
   }
 }
 
@@ -146,6 +166,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): void {
-  deactivateCurrent?.()
-  deactivateCurrent = null
+  for (const dispose of [...deactivators]) dispose()
+  deactivators.clear()
 }

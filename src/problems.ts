@@ -28,19 +28,36 @@ export function defaultMessage(code: PickerProblemCode): string {
 }
 
 export function isPickerProblemCode(value: string): value is PickerProblemCode {
-  return value in MESSAGES
+  return Object.hasOwn(MESSAGES, value)
+}
+
+export function isAbortError(error: unknown): boolean {
+  return knownProblemCode(error) === 'CANCELLED'
+}
+
+export function knownProblemCode(error: unknown): PickerProblemCode | null {
+  if (!isRecord(error)) return null
+  const rawCode = typeof error.code === 'string' ? error.code : ''
+  const name = typeof error.name === 'string' ? error.name : ''
+  if (isPickerProblemCode(rawCode)) return rawCode
+  if (rawCode === 'ERR_ABORTED' || rawCode === 'ABORT_ERR' || rawCode === 'cancelled' || name === 'AbortError') {
+    return 'CANCELLED'
+  }
+  if (rawCode === 'ENOENT') return 'OPENCODE_NOT_FOUND'
+  if (rawCode === 'ETIMEDOUT' || rawCode === 'timeout' || name === 'TimeoutError' || error.killed === true) {
+    return 'OPENCODE_TIMEOUT'
+  }
+  return null
 }
 
 export function problemFromUnknown(error: unknown): PickerProblem {
   if (isRecord(error)) {
     const rawCode = typeof error.code === 'string' ? error.code : ''
     const message = typeof error.message === 'string' ? error.message : undefined
-    if (isPickerProblemCode(rawCode)) return problem(rawCode, message)
-    if (rawCode === 'ERR_ABORTED' || rawCode === 'ABORT_ERR') return problem('CANCELLED')
-    if (rawCode === 'ENOENT') return problem('OPENCODE_NOT_FOUND')
+    const code = knownProblemCode(error)
+    if (code) return problem(code, isPickerProblemCode(rawCode) ? message : undefined)
     if (message) return problem('UNKNOWN', message)
   }
-  if (error instanceof Error && error.message) return problem('UNKNOWN', error.message)
   return problem('UNKNOWN')
 }
 

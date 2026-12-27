@@ -84,7 +84,7 @@ test('picker.load returns workspace, chat, agents and current agent', async () =
   const host = mockHost({ results: STATE_RESULTS })
   const { service } = fakeOpenCode()
   const worker = await mount({ opencode: service }, host)
-  const state = await worker.request('picker.load', { force: true })
+  const state = await worker.request('picker.load', {})
   assert.equal(state.workspace?.path, '/tmp/project')
   assert.equal(state.chats.length, 1)
   assert.equal(state.chats[0].currentAgentId, 'build')
@@ -99,7 +99,7 @@ test('picker.applyAgent posts picker.changed with the confirmed agent', async ()
   const host = mockHost({ results: STATE_RESULTS })
   const { service, calls } = fakeOpenCode()
   const worker = await mount({ opencode: service }, host)
-  await worker.request('picker.load', { force: true })
+  await worker.request('picker.load', {})
   const result = await worker.request('picker.applyAgent', {
     sessionId: 'ses_abc',
     agentId: 'plan'
@@ -119,6 +119,14 @@ test('picker.selectChat stores the session in plugin storage', async () => {
   const state = await worker.request('picker.selectChat', { sessionId: 'ses_abc' })
   assert.equal(state.selectedChatId, 'ses_abc')
   assert.equal(host.data().storage['picker.selectedChat.ws-1'], 'ses_abc')
+  const last = worker.posts.at(-1)
+  assert.equal(last?.event, 'picker.changed')
+  const payload = last?.payload
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !('selectedChatId' in payload)) {
+    assert.fail('picker.changed payload has no selectedChatId')
+    return
+  }
+  assert.equal(payload.selectedChatId, 'ses_abc')
   await worker.deactivate()
 })
 
@@ -126,7 +134,7 @@ test('Orca events trigger a coalesced state refresh for open panels', async () =
   const host = mockHost({ results: STATE_RESULTS })
   const { service, calls } = fakeOpenCode()
   const worker = await mount({ opencode: service, debounceMs: 1 }, host)
-  await worker.request('picker.load', { force: true })
+  await worker.request('picker.load', {})
   const postsBefore = worker.posts.length
   const callsBefore = calls.listAgents
   await worker.emit('agent.status.changed', {
