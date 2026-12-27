@@ -61,8 +61,8 @@ orca plugin install <owner>/<repo>
 
 1. Откройте локальный workspace с Native Chat на агенте `opencode`.
 2. Откройте панель `OpenCode Agent Picker` в правой боковой области Orca.
-3. Выберите Native Chat, если в workspace их несколько. Панель покажет текущего агента и список primary-агентов проекта OpenCode (скрытые и `subagent` отфильтрованы).
-4. Выберите агента и нажмите «Сменить агента». Сессия останется прежней, следующий ход уйдёт новому агенту.
+3. Если в workspace несколько Native Chat, появится выбор чата. В остальных случаях панель показывает сразу список primary-агентов проекта OpenCode (скрытые и `subagent` отфильтрованы).
+4. Выберите агента. Смена начнётся сразу, без отдельной кнопки подтверждения. Сессия останется прежней, следующий ход уйдёт новому агенту.
 5. Если чего-то нет, нажмите «Обновить».
 
 ## Как это работает
@@ -86,7 +86,7 @@ orca plugin install <owner>/<repo>
 orca plugin types .          # обновить .orca/types
 tsc -p .                     # проверка типов
 orca plugin validate .       # manifest и файлы
-orca plugin test .           # 34 теста на node:test через orca/testing
+orca plugin test .           # 35 тестов на node:test через orca/testing
 orca plugin check .          # рендер панели в тестовом окружении
 orca plugin dev watch .      # загрузка в Orca с логами и перезагрузкой
 ```
@@ -99,7 +99,7 @@ orca plugin dev watch .      # загрузка в Orca с логами и пе�
 
 - Orca 1.4.324, plugin host API 1.10.
 - OpenCode 2.6.7.
-- `orca plugin validate .`, `orca plugin check .`, `orca plugin shot`, `tsc -p .`, `orca plugin test .` (34 теста).
+- `orca plugin validate .`, `orca plugin check .`, `orca plugin shot`, `tsc -p .`, `orca plugin test .` (35 тестов).
 - Живой go/no-go: `agents.list` в workspace `LLM_root` вернул для Native Chat `sessionId: ses_d7d39e153ffeH58CyexqxFR1E8`, OpenCode вернул того же агента `build`.
 - Одноразовая Native Chat в тестовом workspace: смена `build` на `plan` через `picker.applyAgent`, затем следующий промпт. `sessionId` и история сохранились, после хода OpenCode всё ещё показывал `plan`, Orca не перезаписала режим. Обратная смена на `build` тоже прошла.
 

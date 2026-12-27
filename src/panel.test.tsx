@@ -1,6 +1,6 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { PickerApplyResult, PickerState } from './protocol'
+import type { PickerState } from './protocol'
 
 function makeState(overrides: Partial<PickerState> = {}): PickerState {
   return {
@@ -15,7 +15,7 @@ function makeState(overrides: Partial<PickerState> = {}): PickerState {
       },
       {
         sessionId: 'ses_def',
-        title: null,
+        title: 'Second chat',
         state: 'done',
         currentAgentId: 'plan',
         unavailable: false
@@ -34,10 +34,9 @@ function makeState(overrides: Partial<PickerState> = {}): PickerState {
   }
 }
 
-test('shows the workspace, chat, current agent and switches the agent', async () => {
+test('selecting an agent applies it immediately without a confirm button', async () => {
   let state = makeState()
   const applied: { sessionId: string; agentId: string }[] = []
-  let applyResult: PickerApplyResult = { ok: true, currentAgentId: 'plan' }
   const host = mockHost({
     requests: {
       'picker.load': () => state,
@@ -52,41 +51,70 @@ test('shows the workspace, chat, current agent and switches the agent', async ()
       },
       'picker.applyAgent': (input) => {
         applied.push(input)
-        if (applyResult.ok) {
-          const agentId = applyResult.currentAgentId ?? input.agentId
-          state = {
-            ...state,
-            currentAgentId: agentId,
-            chats: state.chats.map((chat) =>
-              chat.sessionId === state.selectedChatId ? { ...chat, currentAgentId: agentId } : chat
-            )
-          }
+        const agentId = input.agentId
+        state = {
+          ...state,
+          currentAgentId: agentId,
+          chats: state.chats.map((chat) =>
+            chat.sessionId === state.selectedChatId ? { ...chat, currentAgentId: agentId } : chat
+          )
         }
-        return applyResult
+        return { ok: true, currentAgentId: agentId }
       }
     }
   })
   const view = await mount(panel, { host })
 
-  assert.ok(view.find({ text: 'Project' }))
-  assert.ok(view.find({ text: '/tmp/project' }))
-  assert.ok(view.find({ text: 'OpenCode 2.6.7' }))
-  assert.equal(view.find({ type: 'Badge', text: 'build' })?.text, 'build')
+  assert.ok(view.find({ type: 'Select', label: 'Чат' }))
+  assert.ok(view.find({ type: 'List', label: 'Агент' }))
+  assert.equal(view.find({ type: 'Button' }), null)
 
-  await view.select({ label: 'Агент OpenCode' }, 'plan')
-  await view.press({ text: 'Сменить агента' })
+  await view.press({ label: 'Plan' })
   assert.deepEqual(applied, [{ sessionId: 'ses_abc', agentId: 'plan' }])
-  assert.ok(view.find({ text: /Агент изменён/ }))
 
   await view.post('picker.changed', state)
-  assert.equal(view.find({ type: 'Badge', text: 'plan' })?.text, 'plan')
+  assert.equal(view.find({ type: 'ListItem', label: 'Plan' })?.props.current, true)
+  assert.equal(view.find({ type: 'ListItem', label: 'Build' })?.props.current, false)
 
-  await view.select({ label: 'Native Chat' }, 'ses_def')
+  await view.select({ label: 'Чат' }, 'ses_def')
   assert.equal(state.selectedChatId, 'ses_def')
-  assert.equal(view.find({ type: 'Badge', text: 'plan' })?.text, 'plan')
+  assert.equal(view.find({ type: 'ListItem', label: 'Plan' })?.props.current, true)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('hides the chat selector and unrelated workspace details for a single chat', async () => {
+  const state = makeState({
+    chats: [
+      {
+        sessionId: 'ses_abc',
+        title: 'First chat',
+        state: 'done',
+        currentAgentId: 'build',
+        unavailable: false
+      }
+    ],
+    selectedChatId: 'ses_abc',
+    currentAgentId: 'build'
+  })
+  const host = mockHost({
+    requests: {
+      'picker.load': () => state,
+      'picker.applyAgent': () => ({ ok: true, currentAgentId: 'plan' })
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.equal(view.find({ type: 'Select', label: 'Чат' }), null)
+  assert.ok(view.find({ type: 'List', label: 'Агент' }))
+  const tree = JSON.stringify(view.tree())
+  assert.equal(tree.includes('Project'), false)
+  assert.equal(tree.includes('/tmp/project'), false)
+  assert.equal(tree.includes('2.6.7'), false)
+  assert.equal(tree.includes('ses_abc'), false)
+  assert.equal(tree.includes('First chat'), false)
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
@@ -95,29 +123,24 @@ test('shows a failed apply without losing the chat list', async () => {
   const host = mockHost({
     requests: {
       'picker.load': () => state,
-      'picker.applyAgent': () => ({ ok: false, errorCode: 'AGENT_NOT_FOUND', message: 'Нет такого агента' })
+      'picker.applyAgent': () => ({
+        ok: false,
+        errorCode: 'AGENT_NOT_FOUND',
+        message: 'Нет такого агента'
+      })
     }
   })
   const view = await mount(panel, { host })
-  await view.select({ label: 'Агент OpenCode' }, 'plan')
-  await view.press({ text: 'Сменить агента' })
+  await view.press({ label: 'Plan' })
   assert.ok(view.find({ type: 'Callout', text: /Нет такого агента/ }))
-  assert.ok(view.find({ type: 'Select', label: 'Native Chat' }))
+  assert.ok(view.find({ type: 'Select', label: 'Чат' }))
+  assert.ok(view.find({ type: 'List', label: 'Агент' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('shows an empty agent list', async () => {
-  const state = makeState({ agents: [] })
-  const host = mockHost({ requests: { 'picker.load': () => state } })
-  const view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'EmptyState', label: 'Нет агентов OpenCode' }))
-  assert.deepEqual(view.errors, [])
-  await view.unmount()
-})
-
-test('shows the worker error callout and still renders chats', async () => {
+test('shows the worker error callout and an empty agent state', async () => {
   const state = makeState({
     error: { code: 'OPENCODE_NOT_FOUND', message: 'OpenCode не найден. Установите CLI.' },
     agents: [],
@@ -131,16 +154,15 @@ test('shows the worker error callout and still renders chats', async () => {
         currentAgentId: null,
         unavailable: false
       }
-    ]
+    ],
+    selectedChatId: 'ses_abc'
   })
   const host = mockHost({
     requests: { 'picker.load': () => state }
   })
   const view = await mount(panel, { host })
   assert.ok(view.find({ type: 'Callout', text: /OpenCode не найден\. Установите CLI\./ }))
-  const chatSelect = view.find({ type: 'Select', label: 'Native Chat' })
-  assert.ok(chatSelect)
-  assert.equal(view.valueOf(chatSelect), 'ses_abc')
+  assert.equal(view.find({ type: 'Select', label: 'Чат' }), null)
   assert.ok(view.find({ type: 'EmptyState', label: 'Нет агентов OpenCode' }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
@@ -151,6 +173,7 @@ test('shows empty state without Native Chat', async () => {
   const host = mockHost({ requests: { 'picker.load': () => state } })
   const view = await mount(panel, { host })
   assert.ok(view.find({ type: 'EmptyState', label: 'Нет Native Chat' }))
+  assert.equal(view.find({ type: 'Select', label: 'Агент' }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -165,6 +188,28 @@ test('shows a local error when the worker request fails', async () => {
   })
   const view = await mount(panel, { host })
   assert.ok(view.find({ type: 'Callout', text: /worker is not running/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows an unavailable session warning', async () => {
+  const state = makeState({
+    chats: [
+      {
+        sessionId: 'ses_abc',
+        title: null,
+        state: 'done',
+        currentAgentId: null,
+        unavailable: true
+      }
+    ],
+    selectedChatId: 'ses_abc',
+    currentAgentId: null
+  })
+  const host = mockHost({ requests: { 'picker.load': () => state } })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Callout', text: /Сессия OpenCode не найдена/ }))
+  assert.ok(view.find({ type: 'List', label: 'Агент' }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
