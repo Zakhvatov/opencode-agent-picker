@@ -12,7 +12,7 @@
 
 - Публичный Plugin API не управляет Native Chat: нет методов чтения и записи config options, смены агента, отправки сообщения в чат и выбора активного чата.
 - `workspace.readContext` возвращает id, ветку, имя и терминалы workspace, но не путь. Путь доступен только worker через `workspace.list`.
-- `agents.list` возвращает агентов workspace. По исходникам Orca 1.4.324 Native Chat должен попадать туда с `terminalId: null`, `agent: "opencode"` и `sessionId` провайдера (`ses_...`), но без выбранного агента OpenCode и config options. Это ещё не подтверждено живым вызовом из плагина: до сборки состояния нужен отдельный go/no-go на реальном Native Chat.
+- `agents.list` возвращает агентов workspace. Живой вызов на Orca 1.4.324 подтвердил: Native Chat с начатой сессией приходит с `terminalId: null`, `agent: "opencode"` и `sessionId` провайдера (`ses_...`), но без выбранного агента OpenCode и config options. Свежий Native Chat без первого сообщения имеет пустой `providerHandleChain` и в `agents.list` не попадает.
 - `agent.status.changed` и `workspace.changed` помогают обновлять состояние, но не сообщают выбранного агента и активный чат.
 - `terminal.sendText` работает только с терминалами. У Native Chat терминала нет.
 - Внутренний вызов ACP `session/set_config_option` есть в основном процессе Orca, но плагинам он не доступен.
@@ -20,7 +20,8 @@
 Проверка OpenCode 2.6.7 на этой машине показала:
 
 - Native Chat Orca хранит провайдерский id `ses_...` в цепочке `providerHandleChain`.
-- `GET /api/agent?location[directory]=<path>` возвращает агентов проекта с `id`, `name`, `description`, `mode` и `hidden`.
+- `opencode api GET /api/agent` даже с `location[directory]=<path>` возвращает только агентов домашнего конфига и не видит `.opencode/agents` проекта. Кастомные агенты проекта (`dev-orchestrator`, `product-orchestrator` в `piddock`) видны через `opencode debug agents` с `cwd` workspace.
+- `POST /api/session/{sessionID}/agent` принимает id кастомного агента проекта (проверено на временной сессии с `dev-orchestrator`).
 - `GET /api/session/{sessionID}` возвращает текущего агента сессии.
 - `POST /api/session/{sessionID}/agent` с телом `{"agent":"<Agent.ID>"}` меняет агента той же сессии со следующего вызова модели.
 - Поток `/api/event` содержит событие `session.agent.selected`.
@@ -104,7 +105,7 @@ Orca Plugin API даёт workspace, путь, список чатов и соб�
 1. Панель вызывает `picker.load`.
 2. Worker берёт `workspace.readContext`, получает `workspaceId`.
 3. Worker вызывает `workspace.list`, находит `path` и `hostId`.
-4. Worker вызывает OpenCode `GET /api/agent?location[directory]=<path>`, фильтрует агентов.
+4. Worker вызывает `opencode debug agents` с `cwd` workspace и фильтрует агентов (`mode !== "subagent"`, `hidden !== true`). `/api/agent` на общем сервисе для этого не подходит: он не видит проектную конфигурацию.
 5. Worker вызывает `agents.list({ workspaceId })`, оставляет Native Chat с `terminalId === null`, `agent === "opencode"` и заполненным `sessionId`. Шаг зависит от go/no-go в T0.3: живой вызов должен вернуть именно `ses_...`, а не UUID Orca и не `null`.
 6. Worker читает текущего агента каждой сессии через `GET /api/session/{sessionId}`. Список сессий ограничен разумным числом, запросы идут параллельно с лимитом.
 7. Панель показывает workspace, чат, текущего агента и доступные агенты OpenCode.
@@ -135,7 +136,9 @@ Orca Plugin API даёт workspace, путь, список чатов и соб�
 
 ## Риски и открытые вопросы
 
-- Маппинг Native Chat Orca на `ses_...` через `agents.list.sessionId` подтверждён только чтением исходников Orca 1.4.324. Живой вызов `agents.list` из плагина на чате ещё не делали. Если он вернёт UUID Orca или `null`, у варианта B не останется публичного способа найти сессию OpenCode. Запасной путь на прототип: читать `providerHandleChain` из внутренней SQLite Orca (`agent-session-domain.db`), но это нестабильный внутренний формат, менять его без предупреждения может любое обновление Orca. Такой путь нельзя класть в основу релиза без явного решения и отдельной проверки совместимости; при провале go/no-go переходим к варианту C или запрашиваем публичный идентификатор в Orca.
+- Маппинг Native Chat Orca на `ses_...` через `agents.list.sessionId` подтверждён живым вызовом на Orca 1.4.324: для чата в `LLM_root` пришёл `ses_d7d39e153ffeH58CyexqxFR1E8`, совпавший с сессией OpenCode. Запасной путь через внутреннюю SQLite Orca не понадобился.
+- Свежий Native Chat без первого сообщения имеет пустой `providerHandleChain` и не попадает в `agents.list`. Панель показывает список агентов проекта, но выбор заблокирован, пока у чата нет `ses_...`. При первом сообщении появляется сессия и событие Orca обновляет панель.
+- `/api/agent` на общем сервисе OpenCode не видит проектных кастомных агентов, поэтому список агентов идёт через отладочную команду `opencode debug agents` с `cwd` workspace. Отладочная команда может измениться в следующих версиях OpenCode; адаптер и тесты нужно проверять при обновлении OpenCode.
 - HTTP API OpenCode помечен как experimental. Нужен слой адаптера и проверка версии, чтобы смена API не ломала панель целиком.
 - Orca хранит interaction mode только как `default` (`build`) и `plan`. После смены на кастомного агента нужно проверить, что Orca не перезаписывает mode при следующей отправке промпта.
 - Активный Native Chat не доступен через Plugin API. В v1 пользователь выбирает чат в панели.
@@ -158,7 +161,7 @@ Orca Plugin API даёт workspace, путь, список чатов и соб�
 ### Итерация 1. Панель и чтение состояния
 
 - [x] T1.1 Worker получает workspace через `workspace.readContext` и путь через `workspace.list`. Обработать отсутствие workspace и удалённый `hostId`.
-- [x] T1.2 Реализовать `OpenCodeClient.listAgents(directory)` с фильтром `mode !== "subagent"` и `hidden !== true`.
+- [x] T1.2 Реализовать `OpenCodeClient.listAgents(directory)` через `opencode debug agents` с `cwd` workspace и фильтром `mode !== "subagent"` и `hidden !== true`.
 - [x] T1.3 Начинать только после успешного T0.3. Реализовать список Native Chat через `agents.list`, чтение `sessionId` и текущего агента через `GET /api/session/{id}`. Если T0.3 дал `null` или UUID Orca, задачу не начинать до выбранного обходного решения.
 - [x] T1.4 Собрать компонентную панель: workspace, выбор чата, список агентов, отметка текущего агента, загрузка, пустое состояние, ошибка, кнопка обновления.
 - [x] T1.5 Покрыть тестами адаптер и сборку состояния с подставным OpenCode и подставным Orca.
@@ -180,7 +183,7 @@ Orca Plugin API даёт workspace, путь, список чатов и соб�
 
 - [x] T3.1 Worker подписывается на `agent.status.changed` и `workspace.changed`, сбрасывает кэш и отправляет `picker.changed` в панель.
 - [x] T3.2 Добавить обновление по событиям OpenCode `/api/event` (`session.agent.selected`), с запасным обновлением по событиям Orca и ручной кнопкой.
-- [x] T3.3 Реализовать выбор и запоминание сессии при нескольких Native Chat, обработку исчезнувшей сессии и нового чата без `sessionId`.
+- [x] T3.3 Реализовать выбор и запоминание сессии при нескольких Native Chat, обработку исчезнувшей сессии и нового чата без `sessionId`. Для чата без `sessionId` панель показывает агентов проекта и подсказку отправить первое сообщение.
 - [x] T3.4 Ограничить параллельные запросы, добавить таймауты, отмену и защиту от устаревших ответов.
 - [x] T3.5 Показать понятные сообщения для отсутствующего `opencode`, удалённого workspace и недоступного API.
 

@@ -29,7 +29,13 @@ type ExecError = {
 export type ExecFileFn = (
   file: string,
   args: readonly string[],
-  options: { timeout: number; maxBuffer: number; encoding: 'utf8'; signal?: AbortSignal }
+  options: {
+    timeout: number
+    maxBuffer: number
+    encoding: 'utf8'
+    signal?: AbortSignal
+    cwd?: string
+  }
 ) => Promise<ExecResult>
 type SpawnFn = typeof spawn
 
@@ -234,14 +240,19 @@ export class OpenCodeClient implements OpenCodeService {
     this.apiTimeoutMs = options.apiTimeoutMs ?? API_TIMEOUT_MS
   }
 
-  private async run(args: readonly string[], timeout: number, options?: CallOptions): Promise<ExecResult> {
+  private async run(
+    args: readonly string[],
+    timeout: number,
+    options?: CallOptions & { cwd?: string }
+  ): Promise<ExecResult> {
     if (options?.signal?.aborted) throw new OpenCodeError('CANCELLED')
     try {
       return await this.exec(this.binary, args, {
         timeout,
         maxBuffer: MAX_BUFFER,
         encoding: 'utf8',
-        signal: options?.signal
+        signal: options?.signal,
+        cwd: options?.cwd
       })
     } catch (error) {
       throw errorFromExec(error)
@@ -268,18 +279,20 @@ export class OpenCodeClient implements OpenCodeService {
     if (!directory || directory.length > 32 * 1024 || directory.includes('\u0000')) {
       throw new OpenCodeError('INVALID_INPUT', 'Некорректный путь workspace.')
     }
-    const result = await this.run(
-      ['api', 'GET', '/api/agent', '--param', `location[directory]=${directory}`],
-      this.apiTimeoutMs,
-      options
-    )
-    const data = dataOf(parseJson(result.stdout))
-    if (!Array.isArray(data)) {
-      throw new OpenCodeError('BAD_RESPONSE', 'В ответе /api/agent нет массива data.')
+    // `/api/agent` on the shared service answers with the server directory's config and
+    // misses project agents. Running `debug agents` with the workspace as cwd reads the
+    // project's own `.opencode/agents` and opencode.json.
+    const result = await this.run(['debug', 'agents'], this.apiTimeoutMs, {
+      ...options,
+      cwd: directory
+    })
+    const parsed = parseJson(result.stdout)
+    if (!Array.isArray(parsed)) {
+      throw new OpenCodeError('BAD_RESPONSE', 'В ответе debug agents нет массива агентов.')
     }
     const seen = new Set<string>()
     const agents: OpenCodeAgent[] = []
-    for (const item of data) {
+    for (const item of parsed) {
       const agent = normalizeAgent(item)
       if (!agent || seen.has(agent.id)) continue
       seen.add(agent.id)

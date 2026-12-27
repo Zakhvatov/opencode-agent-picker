@@ -28,18 +28,15 @@ function scripted(handler: (args: readonly string[]) => string) {
   return { calls, exec }
 }
 
-test('listAgents filters hidden, subagents and duplicates', async () => {
-  const body = JSON.stringify({
-    location: { directory: '/tmp/my project' },
-    data: [
-      { id: 'build', name: 'Build', description: 'Default', mode: 'primary', hidden: false },
-      { id: 'hidden', name: 'Hidden', mode: 'primary', hidden: true },
-      { id: 'explore', name: 'Explore', mode: 'subagent', hidden: false },
-      { id: 'custom', name: '', description: 42, mode: 'all', hidden: false },
-      { id: 'build', name: 'Dup', mode: 'primary', hidden: false },
-      { id: '', name: 'Bad', mode: 'primary', hidden: false }
-    ]
-  })
+test('listAgents reads project agents with the workspace as cwd', async () => {
+  const body = JSON.stringify([
+    { id: 'build', name: 'Build', description: 'Default', mode: 'primary', hidden: false },
+    { id: 'hidden', name: 'Hidden', mode: 'primary', hidden: true },
+    { id: 'explore', name: 'Explore', mode: 'subagent', hidden: false },
+    { id: 'custom', name: '', description: 42, mode: 'all', hidden: false },
+    { id: 'build', name: 'Dup', mode: 'primary', hidden: false },
+    { id: '', name: 'Bad', mode: 'primary', hidden: false }
+  ])
   const { calls, exec } = scripted(() => body)
   const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
   const agents = await client.listAgents('/tmp/my project')
@@ -49,13 +46,8 @@ test('listAgents filters hidden, subagents and duplicates', async () => {
   ])
   assert.equal(calls.length, 1)
   assert.equal(calls[0].file, '/fake/opencode')
-  assert.deepEqual(calls[0].args, [
-    'api',
-    'GET',
-    '/api/agent',
-    '--param',
-    'location[directory]=/tmp/my project'
-  ])
+  assert.deepEqual(calls[0].args, ['debug', 'agents'])
+  assert.equal(calls[0].options.cwd, '/tmp/my project')
 })
 
 test('listAgents turns malformed JSON into BAD_RESPONSE', async () => {

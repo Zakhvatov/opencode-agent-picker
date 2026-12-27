@@ -173,11 +173,9 @@ export default function Panel() {
       {current && current.workspace && current.error?.code !== 'REMOTE_WORKSPACE' ? (
         <>
           {current.chats.length === 0 ? (
-            <EmptyState
-              title="Нет Native Chat"
-              description="Откройте Native Chat с агентом opencode в этом workspace."
-              icon="agent"
-            />
+            <Text muted size="xs">
+              Отправьте первое сообщение в Native Chat, чтобы выбрать агента.
+            </Text>
           ) : null}
 
           {current.chats.length > 1 ? (
@@ -202,15 +200,13 @@ export default function Panel() {
             </Callout>
           ) : null}
 
-          {current.chats.length > 0 && current.agents.length === 0 ? (
+          {current.agents.length === 0 ? (
             <EmptyState
               title="Нет агентов OpenCode"
               description="Проверьте настройки проекта OpenCode и доступность CLI."
               icon="agent"
             />
-          ) : null}
-
-          {current.chats.length > 0 && current.agents.length > 0 ? (
+          ) : (
             <Stack gap="xs">
               <List label="Агент">
                 {current.agents.map((agent) => (
@@ -231,7 +227,7 @@ export default function Panel() {
                 </Text>
               ) : null}
             </Stack>
-          ) : null}
+          )}
         </>
       ) : null}
     </Stack>

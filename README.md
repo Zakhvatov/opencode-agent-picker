@@ -19,7 +19,7 @@ ADR с архитектурой и планом: [docs/adr/0001-opencode-agent-p
 - Только Native Chat с агентом `opencode` и установленным OpenCode 2.x.
 - Панель живёт в правой боковой области Orca. Встроить выбор в окно чата через публичный Plugin API Orca нельзя.
 - Orca не сообщает, какой Native Chat сейчас открыт. При нескольких чатах выбор остаётся в панели.
-- Свежий Native Chat без первого сообщения может ещё не иметь `sessionId` OpenCode.
+- Свежий Native Chat без первого сообщения ещё не имеет `sessionId` OpenCode и не попадает в `agents.list`. Панель покажет агентов проекта, но выбор станет доступен после первого сообщения.
 - Не поддерживаются `opencode2`, терминальные агенты, SSH, WSL и paired runtime.
 - HTTP API OpenCode помечен как experimental. Адаптер проверяет версию и наличие нужных вызовов при работе.
 
@@ -60,15 +60,17 @@ orca plugin install <owner>/<repo>
 ## Использование
 
 1. Откройте локальный workspace с Native Chat на агенте `opencode`.
-2. Откройте панель `OpenCode Agent Picker` в правой боковой области Orca.
-3. Если в workspace несколько Native Chat, появится выбор чата. В остальных случаях панель показывает сразу список primary-агентов проекта OpenCode (скрытые и `subagent` отфильтрованы).
-4. Выберите агента. Смена начнётся сразу, без отдельной кнопки подтверждения. Сессия останется прежней, следующий ход уйдёт новому агенту.
-5. Если чего-то нет, нажмите «Обновить».
+2. Если Native Chat только открыли и в ней ещё нет сообщений, отправьте первое сообщение. До этого у чата нет `sessionId` OpenCode, и список агентов в панели заблокирован.
+3. Откройте панель `OpenCode Agent Picker` в правой боковой области Orca.
+4. Если в workspace несколько Native Chat, появится выбор чата. В остальных случаях панель показывает сразу список primary-агентов проекта OpenCode (скрытые и `subagent` отфильтрованы).
+5. Выберите агента. Смена начнётся сразу, без отдельной кнопки подтверждения. Сессия останется прежней, следующий ход уйдёт новому агенту.
+6. Если чего-то нет, нажмите «Обновить».
 
 ## Как это работает
 
 - Orca Host API даёт `workspace.readContext`, `workspace.list`, `agents.list`, события и хранилище плагина. Через `agents.list` для Native Chat приходит провайдерский `sessionId` вида `ses_...` и `terminalId: null`.
-- Worker вызывает CLI `opencode api`: `GET /api/agent?location[directory]=<path>`, `GET /api/session/{id}`, `POST /api/session/{id}/agent` с `{"agent":"<id>"}` и поток `GET /api/event`.
+- Список агентов worker получает через `opencode debug agents` с `cwd` workspace: так видны кастомные агенты из `.opencode/agents` и `opencode.json` проекта. `opencode api GET /api/agent` на общем сервисе возвращает только агентов из домашнего конфига, поэтому для списка агентов он не подходит.
+- Текущего агента и смену worker делает через CLI `opencode api`: `GET /api/session/{id}`, `POST /api/session/{id}/agent` с `{"agent":"<id>"}` и поток `GET /api/event`.
 - Перед сменой агента worker заново проверяет workspace, что сессия принадлежит Native Chat этого workspace и что агент есть в свежем списке OpenCode. После `POST` он читает сессию и сверяет `agent`.
 - Второе ACP-соединение не открывается, новая сессия не создаётся.
 - `opencode` запускается через `execFile` с фиксированными аргументами, без shell. Значения пути, id сессии и id агента проверяются и передаются аргументами или JSON.
@@ -102,6 +104,7 @@ orca plugin dev watch .      # загрузка в Orca с логами и пе�
 - `orca plugin validate .`, `orca plugin check .`, `orca plugin shot`, `tsc -p .`, `orca plugin test .` (35 тестов).
 - Живой go/no-go: `agents.list` в workspace `LLM_root` вернул для Native Chat `sessionId: ses_d7d39e153ffeH58CyexqxFR1E8`, OpenCode вернул того же агента `build`.
 - Одноразовая Native Chat в тестовом workspace: смена `build` на `plan` через `picker.applyAgent`, затем следующий промпт. `sessionId` и история сохранились, после хода OpenCode всё ещё показывал `plan`, Orca не перезаписала режим. Обратная смена на `build` тоже прошла.
+- Проект `piddock` с кастомными агентами: `opencode debug agents` с `cwd` проекта вернул `dev-orchestrator` и `product-orchestrator` среди primary-агентов, панель показала их в списке. На временной сессии OpenCode смена на `dev-orchestrator` через API прошла.
 
 Не проверялось вживую:
 

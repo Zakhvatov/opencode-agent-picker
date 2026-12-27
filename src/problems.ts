@@ -4,7 +4,7 @@ const MESSAGES: Record<PickerProblemCode, string> = {
   NO_WORKSPACE: 'Нет активного workspace Orca.',
   REMOTE_WORKSPACE: 'Плагин пока работает только с локальными workspace на этой машине.',
   OPENCODE_NOT_FOUND: 'OpenCode не найден. Проверьте, что команда opencode доступна или задан OPENCODE_BIN.',
-  OPENCODE_UNSUPPORTED: 'Нужен OpenCode 2.x с HTTP API /api/agent и /api/session.',
+  OPENCODE_UNSUPPORTED: 'Нужен OpenCode 2.x с debug agents и HTTP API /api/session.',
   OPENCODE_UNAVAILABLE: 'OpenCode не ответил через свой CLI.',
   OPENCODE_TIMEOUT: 'OpenCode не ответил вовремя.',
   BAD_RESPONSE: 'OpenCode вернул неожиданный ответ.',
