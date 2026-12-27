@@ -122,7 +122,7 @@ test('loads a local workspace, its Native Chat and the selected agent', async ()
     agents: [
       nativeChat('ses_abc'),
       { terminalId: 'term-1', title: 'Terminal', agent: 'opencode', state: 'done', sessionId: 'ses_term' },
-      nativeChat('ses_other', { agent: 'opencode2' }),
+      nativeChat('ses_other', { agent: 'other' }),
       nativeChat(null)
     ]
   })

@@ -58,7 +58,6 @@ Orca Plugin API даёт workspace, путь, список чатов и соб�
 - SSH, WSL и paired runtime, где сервис OpenCode работает не на desktop;
 - терминальные агенты и `terminal.sendText`;
 - создание новой сессии, смена провайдера и смена модели;
-- поддержка harness `opencode2` до отдельной проверки его CLI и API;
 - автоматическое определение активного Native Chat, такого поля у Orca нет.
 
 ## Архитектура
