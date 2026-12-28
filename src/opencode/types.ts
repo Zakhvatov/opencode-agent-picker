@@ -22,6 +22,7 @@ export type AgentChangeEvent = {
 
 export type CallOptions = {
   signal?: AbortSignal
+  directory?: string
 }
 
 export interface OpenCodeService {

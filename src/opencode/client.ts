@@ -269,7 +269,7 @@ export class OpenCodeClient implements OpenCodeService {
   private async run(
     args: readonly string[],
     timeout: number,
-    options?: CallOptions & { cwd?: string }
+    options?: CallOptions
   ): Promise<ExecResult> {
     if (options?.signal?.aborted) throw new OpenCodeError('CANCELLED')
     try {
@@ -278,7 +278,7 @@ export class OpenCodeClient implements OpenCodeService {
         maxBuffer: MAX_BUFFER,
         encoding: 'utf8',
         signal: options?.signal,
-        cwd: options?.cwd
+        cwd: options?.directory
       })
     } catch (error) {
       throw errorFromExec(error)
@@ -312,7 +312,7 @@ export class OpenCodeClient implements OpenCodeService {
     // project's own `.opencode/agents` and opencode.json.
     const result = await this.run(['debug', 'agents'], this.apiTimeoutMs, {
       ...options,
-      cwd: directory
+      directory
     })
     const parsed = parseJson(result.stdout)
     if (!Array.isArray(parsed)) {
@@ -346,7 +346,10 @@ export class OpenCodeClient implements OpenCodeService {
     if (!directory || directory.length > 32 * 1024 || directory.includes('\u0000')) {
       throw new OpenCodeError('INVALID_INPUT', 'Некорректный путь workspace.')
     }
-    const result = await this.run(['api', 'GET', '/api/session'], this.apiTimeoutMs, options)
+    const result = await this.run(['api', 'GET', '/api/session'], this.apiTimeoutMs, {
+      ...options,
+      directory
+    })
     const response = parseJson(result.stdout)
     if (!isJsonRecord(response) || !Array.isArray(response.data)) {
       throw new OpenCodeError('BAD_RESPONSE', 'В ответе /api/session нет массива data.')

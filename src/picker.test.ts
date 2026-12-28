@@ -68,6 +68,7 @@ function makeOpenCode(options: {
   version?: string | Error
   agents?: { id: string; name: string; description: string; mode: string }[] | Error
   sessions?: Record<string, { id: string; agent: string | null; title: string | null } | Error>
+  sessionReader?: (sessionId: string) => { id: string; agent: string | null; title: string | null } | Error
   onSwitch?: (sessionId: string, agentId: string) => void
   switchError?: Error
   sessionList?: OpenCodeSessionSummary[] | (() => OpenCodeSessionSummary[])
@@ -95,9 +96,11 @@ function makeOpenCode(options: {
         ]
       )
     },
-    async getSession(sessionId) {
-      calls.getSession.push(sessionId)
-      const value = options.sessions?.[sessionId]
+    async getSession(sessionId, sessionOptions) {
+      calls.getSession.push(sessionOptions?.directory ? `${sessionId}@${sessionOptions.directory}` : sessionId)
+      const value = options.sessionReader
+        ? options.sessionReader(sessionId)
+        : options.sessions?.[sessionId]
       if (value instanceof Error) throw value
       if (!value) throw new OpenCodeError('SESSION_NOT_FOUND')
       return value
@@ -148,7 +151,7 @@ test('loads a local workspace, its Native Chat and the selected agent', async ()
   assert.equal(state.opencodeVersion, '2.6.7')
   assert.equal(state.updatedAt, NOW)
   assert.deepEqual(calls.listAgents, [PATH])
-  assert.deepEqual(calls.getSession, ['ses_abc'])
+  assert.deepEqual(calls.getSession, [`ses_abc@${PATH}`])
 })
 
 test('multiple chats need a stored selection and fall back safely', async () => {
@@ -289,7 +292,7 @@ test('applyAgent switches, confirms and refreshes the state', async () => {
   assert.deepEqual(outcome.result, { ok: true, currentAgentId: 'plan' })
   assert.equal(outcome.state?.currentAgentId, 'plan')
   assert.deepEqual(calls.switchAgent, [['ses_abc', 'plan']])
-  assert.deepEqual(calls.getSession, ['ses_abc', 'ses_abc'])
+  assert.deepEqual(calls.getSession, [`ses_abc@${PATH}`, `ses_abc@${PATH}`])
 })
 
 test('applyAgent rejects an agent that is not in the filtered list', async () => {
@@ -319,16 +322,40 @@ test('applyAgent rejects a session from another workspace', async () => {
 
 test('applyAgent reports APPLY_UNCONFIRMED when OpenCode keeps the old agent', async () => {
   const host = makeHost().host
-  const { service } = makeOpenCode({
+  const { service, calls } = makeOpenCode({
     sessions: { ses_abc: { id: 'ses_abc', agent: 'build', title: null } }
   })
   const outcome = await applyAgent(
-    { host, opencode: service, now: () => NOW },
+    { host, opencode: service, now: () => NOW, delay: async () => {} },
     { sessionId: 'ses_abc', agentId: 'plan' }
   )
   assert.equal(outcome.result.ok, false)
   assert.equal(outcome.result.errorCode, 'APPLY_UNCONFIRMED')
   assert.equal(outcome.state, null)
+  assert.equal(calls.switchAgent.length, 2)
+})
+
+test('applyAgent retries confirmation and re-sends the switch when the read lags', async () => {
+  let switched = false
+  let readsAfterSwitch = 0
+  const host = makeHost().host
+  const { service, calls } = makeOpenCode({
+    sessionReader: (sessionId) => {
+      if (!switched) return { id: sessionId, agent: null, title: null }
+      readsAfterSwitch++
+      return { id: sessionId, agent: readsAfterSwitch >= 3 ? 'plan' : null, title: null }
+    },
+    onSwitch: () => {
+      switched = true
+    }
+  })
+  const outcome = await applyAgent(
+    { host, opencode: service, now: () => NOW, delay: async () => {} },
+    { sessionId: 'ses_abc', agentId: 'plan' }
+  )
+  assert.deepEqual(outcome.result, { ok: true, currentAgentId: 'plan' })
+  assert.equal(calls.switchAgent.length, 2)
+  assert.ok(calls.getSession.length >= 3)
 })
 
 test('applyAgent validates input', async () => {
@@ -383,6 +410,7 @@ test('startChat opens a new chat, waits for the OpenCode session and sets the ag
   assert.deepEqual(launched, [PATH])
   assert.deepEqual(calls.listSessions, [PATH, PATH, PATH])
   assert.deepEqual(calls.switchAgent, [['ses_new', 'plan']])
+  assert.ok(calls.getSession.includes(`ses_new@${PATH}`))
 })
 
 test('startChat rejects an unknown agent before launching a chat', async () => {
@@ -581,7 +609,7 @@ test('loadPickerState caps session reads and keeps the stored selection', async 
   assert.equal(state.selectedChatId, 'ses_chat_29')
   assert.equal(state.currentAgentId, 'build')
   assert.equal(calls.getSession.length, 25)
-  assert.ok(calls.getSession.includes('ses_chat_29'))
+  assert.ok(calls.getSession.includes(`ses_chat_29@${PATH}`))
 })
 
 test('selectChat validates the id before loading state', async () => {

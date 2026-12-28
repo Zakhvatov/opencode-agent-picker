@@ -135,9 +135,10 @@ test('getSession reads the agent and title', async () => {
     })
   )
   const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
-  const session = await client.getSession('ses_abc')
+  const session = await client.getSession('ses_abc', { directory: '/tmp/project' })
   assert.deepEqual(session, { id: 'ses_abc', agent: 'plan', title: 'My chat' })
   assert.deepEqual(calls[0].args, ['api', 'GET', '/api/session/ses_abc'])
+  assert.equal(calls[0].options.cwd, '/tmp/project')
 })
 
 test('getSession maps a missing session to SESSION_NOT_FOUND', async () => {
@@ -206,7 +207,7 @@ test('getSession and switchAgent validate ids without calling the CLI', async ()
 test('switchAgent posts the agent as JSON data', async () => {
   const { calls, exec } = scripted(() => '')
   const client = new OpenCodeClient({ binary: '/fake/opencode', exec })
-  await client.switchAgent('ses_abc', 'plan')
+  await client.switchAgent('ses_abc', 'plan', { directory: '/tmp/project' })
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0].args, [
     'api',
@@ -215,6 +216,7 @@ test('switchAgent posts the agent as JSON data', async () => {
     '--data',
     '{"agent":"plan"}'
   ])
+  assert.equal(calls[0].options.cwd, '/tmp/project')
 })
 
 test('exec failures map to stable problem codes', async () => {

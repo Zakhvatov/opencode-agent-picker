@@ -1,6 +1,6 @@
 import { OpenCodeError } from './opencode/errors'
 import { isAgentId, isSessionId } from './opencode/client'
-import type { OpenCodeService } from './opencode/types'
+import type { OpenCodeService, OpenCodeSession } from './opencode/types'
 import type { NativeChatLaunch, NativeChatLauncher } from './orca/launcher'
 import { isAbortError, isRecord, problem, problemFromUnknown } from './problems'
 import type {
@@ -181,6 +181,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
     }
     const { row } = resolved
     workspace = resolved.workspace
+    const workspacePath = workspace.path
 
     let error: PickerProblem | null = null
     let chatRows: OrcaAgentRow[] = []
@@ -219,7 +220,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
 
     if (opencodeReady) {
       try {
-        agents = toPickerAgents(await opencode.listAgents(workspace.path, { signal }))
+        agents = toPickerAgents(await opencode.listAgents(workspacePath, { signal }))
       } catch (cause) {
         error = error ?? problemFromUnknown(cause)
       }
@@ -235,7 +236,7 @@ export async function loadPickerState(deps: PickerDeps, options: LoadOptions = {
         CHAT_READ_CONCURRENCY,
         async (chat) => {
           try {
-            const session = await opencode.getSession(chat.sessionId, { signal })
+            const session = await opencode.getSession(chat.sessionId, { signal, directory: workspacePath })
             return { chat, session, error: null as PickerProblem | null }
           } catch (cause) {
             const issue = problemFromUnknown(cause)
@@ -319,7 +320,10 @@ export async function selectChat(
     state.opencodeVersion
   ) {
     try {
-      const session = await deps.opencode.getSession(sessionId, { signal: options.signal })
+      const session = await deps.opencode.getSession(sessionId, {
+        signal: options.signal,
+        directory: state.workspace.path
+      })
       selected.currentAgentId = session.agent
       selected.title = session.title ?? selected.title
     } catch (cause) {
@@ -336,6 +340,27 @@ export async function selectChat(
     error: storageError ?? state.error,
     updatedAt: (deps.now ?? Date.now)()
   }
+}
+
+async function confirmAgentSwitch(
+  deps: PickerDeps,
+  sessionId: string,
+  agentId: string,
+  directory: string
+): Promise<{ confirmed: boolean; session: OpenCodeSession | null }> {
+  const pause = deps.delay ?? wait
+  let session: OpenCodeSession | null = null
+  let retried = false
+  for (let attempt = 0; attempt < 5; attempt++) {
+    session = await deps.opencode.getSession(sessionId, { directory })
+    if (session.agent === agentId) return { confirmed: true, session }
+    if (!retried && attempt >= 1) {
+      retried = true
+      await deps.opencode.switchAgent(sessionId, agentId, { directory })
+    }
+    if (attempt < 4) await pause(150)
+  }
+  return { confirmed: false, session }
 }
 
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -387,7 +412,7 @@ export async function startChat(
       return fail(problem('AGENT_NOT_FOUND'))
     }
 
-    const before = await deps.opencode.listSessions(row.path, { signal })
+    const before = await deps.opencode.listSessions(row.path, { signal, directory: row.path })
     const beforeIds = new Set(before.map((session) => session.id))
 
     let launch: NativeChatLaunch
@@ -415,7 +440,9 @@ export async function startChat(
     let candidate: string | null = null
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (signal?.aborted) return fail(problem('CANCELLED'))
-      const fresh = freshFrom(await deps.opencode.listSessions(row.path, { signal }))
+      const fresh = freshFrom(
+        await deps.opencode.listSessions(row.path, { signal, directory: row.path })
+      )
       if (fresh.length > 1) {
         return fail(
           problem(
@@ -440,7 +467,9 @@ export async function startChat(
     }
 
     await pause(250, signal)
-    const confirmedFresh = freshFrom(await deps.opencode.listSessions(row.path, { signal }))
+    const confirmedFresh = freshFrom(
+      await deps.opencode.listSessions(row.path, { signal, directory: row.path })
+    )
     if (confirmedFresh.length !== 1 || confirmedFresh[0].id !== candidate) {
       return fail(
         problem(
@@ -451,17 +480,17 @@ export async function startChat(
     }
     const newSessionId = candidate
 
-    await deps.opencode.switchAgent(newSessionId, agentId, { signal })
-    const confirmed = await deps.opencode.getSession(newSessionId)
-    if (confirmed.agent !== agentId) {
+    await deps.opencode.switchAgent(newSessionId, agentId, { signal, directory: row.path })
+    const confirmation = await confirmAgentSwitch(deps, newSessionId, agentId, row.path)
+    if (!confirmation.confirmed || !confirmation.session) {
       return fail(
         problem(
           'APPLY_UNCONFIRMED',
-          `OpenCode не подтвердил смену агента: сейчас ${confirmed.agent ?? 'агент не выбран'}.`
+          `OpenCode не подтвердил смену агента: сейчас ${confirmation.session?.agent ?? 'агент не выбран'}.`
         )
       )
     }
-    return { ok: true, sessionId: newSessionId, agentId: confirmed.agent }
+    return { ok: true, sessionId: newSessionId, agentId }
   } catch (cause) {
     const issue = problemFromUnknown(cause)
     return { ok: false, errorCode: issue.code, message: issue.message }
@@ -509,19 +538,19 @@ export async function applyAgent(
       return fail(problem('AGENT_NOT_FOUND'))
     }
 
-    await deps.opencode.switchAgent(sessionId, agentId, { signal })
-    const confirmed = await deps.opencode.getSession(sessionId)
-    if (confirmed.agent !== agentId) {
+    await deps.opencode.switchAgent(sessionId, agentId, { signal, directory: row.path })
+    const confirmation = await confirmAgentSwitch(deps, sessionId, agentId, row.path)
+    if (!confirmation.confirmed || !confirmation.session) {
       return fail(
         problem(
           'APPLY_UNCONFIRMED',
-          `OpenCode не подтвердил смену агента: сейчас ${confirmed.agent ?? 'агент не выбран'}.`
+          `OpenCode не подтвердил смену агента: сейчас ${confirmation.session?.agent ?? 'агент не выбран'}.`
         )
       )
     }
 
     const state = await loadPickerState(deps)
-    return { result: { ok: true, currentAgentId: confirmed.agent }, state }
+    return { result: { ok: true, currentAgentId: agentId }, state }
   } catch (cause) {
     return fail(cause)
   }
